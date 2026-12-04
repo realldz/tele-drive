@@ -71,3 +71,11 @@ export const API_TIMEOUT_MS = 90000;
 // Admin logs
 export const ADMIN_LOGS_DEFAULT_LIMIT = 100;
 export const ADMIN_LOGS_MAX_LIMIT = 5000;
+
+// Admin transfer nodes & dashboard polling
+export const ADMIN_NODES_POLL_INTERVAL_MS = 10_000;
+export const ADMIN_DASHBOARD_POLL_INTERVAL_MS = 10_000;
+export const DEFAULT_NODE_WEIGHT = 100;
+export const DEFAULT_BOT_RATE_LIMIT_PER_MIN = 18;
+export const NODE_LOG_LEVELS = ['info', 'debug', 'warn', 'error'] as const;
+

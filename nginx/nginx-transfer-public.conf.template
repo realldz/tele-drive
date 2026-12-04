@@ -1,30 +1,21 @@
-# ─── Public data-plane nginx (HOST-GO, public :80/:443) ─────────────────────
-# Standalone public origin for the Go transfer service on the data-plane host.
-# Clients hit https://${TRANSFER_DOMAIN}/* DIRECTLY — this bypasses the core edge
-# nginx entirely (no cross-host hop). It fronts ONLY the data plane:
+# ─── Public data-plane nginx (Transfer Node VPS, public :80/:443) ────────────
+# Standalone public origin for a Transfer Node (`backend-transfer-go`).
+# Browsers and S3 clients connect to this host DIRECTLY — zero cross-host traffic
+# through the control-plane host:
 #
-#   /files/*    → /v1/transfer/*          (signed download links, media streaming)
-#   /transfer/* → /v1/transfer/*          (transfer API: stream, download-token, ...)
-#   /public/*   → /v1/transfer/public/*   (public S3 object access, no auth)
+#   /transfer/upload/* → /v1/transfer/upload/* (direct chunked & stream uploads)
+#   /transfer/*        → /v1/transfer/*        (stream, download-token, zip part, ...)
+#   /files/*           → /v1/transfer/*        (signed download/preview links)
+#   /folders/*         → /v1/folders/*         (shared-folder download & stream)
+#   /public/*          → /v1/transfer/public/* (public S3 object access)
 #
-# It is SEPARATE from nginx-fastpath (:8088 internal), which fronts the Telegram
-# bot token and must NEVER be exposed publicly. This block only proxies to
-# backend-transfer:3001 (in-compose on this host); it never reaches the bot API.
+# When ${S3_DOMAIN} is set in .env.transfer, entrypoint-transfer-public.sh also
+# enables the S3 Edge server block below, proxying ALL S3 API requests (`/` and
+# `/:bucket/*`) straight to backend-transfer:3001 with Host, Authorization, and
+# all x-amz-* headers intact for AWS SigV4 verification.
 #
-# TRANSFER_DOMAIN MUST differ from S3_DOMAIN: the S3 SigV4 host filter
-# (s3HostFilter, Go) only gates the bare /:bucket/* object routes, NOT the
-# /v1/transfer/* routes served here — so GetConfig/stream/public are unaffected.
-#
-# CORS: NOT set here. The Go service owns CORS (Phase 2) so it can honor the
-# credentialed cross-origin allow-list; setting it here too would double the
-# headers and make browsers reject the response.
-#
-# Firewall: only this nginx (public 80/443) faces the internet. backend-transfer
-# 3001 and gRPC 50051 stay bound to the private NIC (GO_PRIVATE_IP) — never public.
-#
-# Vars expanded by entrypoint-transfer-public.sh: ${TRANSFER_DOMAIN},
-# ${SSL_CERT_FILE}, ${SSL_KEY_FILE}. Nginx runtime vars ($host, $request_id, ...)
-# are left intact.
+# CORS is owned by backend-transfer-go (dynamically synced from Core), NOT set
+# here — setting CORS headers in nginx too would duplicate headers and break XHR.
 
 # ─── Default HTTP catch-all (404 for direct-IP access) ───────────────
 server {
@@ -57,9 +48,6 @@ server {
     server_name ${TRANSFER_DOMAIN};
     client_max_body_size 0;
 
-    # Docker embedded DNS: proxy_pass to a variable ($transfer_upstream) forces
-    # runtime name resolution, so backend-transfer may boot AFTER this nginx
-    # without a config-load failure. Matches nginx.conf.template.
     resolver 127.0.0.11 valid=10s ipv6=off;
 
     ssl_certificate     /etc/nginx/ssl/${SSL_CERT_FILE};
@@ -69,37 +57,93 @@ server {
     ssl_ciphers HIGH:!aNULL:!MD5;
     ssl_prefer_server_ciphers on;
 
-    # Direct file/stream routes used by signed download links and media streaming.
-    location /files/ {
-        # set MUST precede rewrite: `rewrite ... break` halts the rewrite phase
-        # (which includes `set`), so a `set` placed after it never runs and
-        # $transfer_upstream stays empty -> proxy_pass http://:3001 -> 500.
+    # Direct chunked & stream uploads (POST/PUT /transfer/upload/:id[/chunk/:idx]).
+    location /transfer/upload/ {
         set $transfer_upstream backend-transfer;
-        rewrite ^/files/(.*) /v1/transfer/$1 break;
+        rewrite ^/transfer/(.*) /v1/transfer/$1 break;
         proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Request-ID $request_id;
 
+        client_max_body_size 0;
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }
 
-    # Transfer API routes (stream, download-token, share, ...).
+    # Transfer API routes (stream, download-token, zip part serving, share, ...).
     location /transfer/ {
         set $transfer_upstream backend-transfer;
         rewrite ^/transfer/(.*) /v1/transfer/$1 break;
         proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Request-ID $request_id;
 
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Canonical /v1/transfer/* and /api/v1/transfer/* aliases (tolerates publicUrl with /v1 or /api/v1).
+    location /v1/transfer/ {
+        set $transfer_upstream backend-transfer;
+        proxy_pass http://$transfer_upstream:3001$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $request_id;
+
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /api/v1/transfer/ {
+        set $transfer_upstream backend-transfer;
+        rewrite ^/api/v1/transfer/(.*) /v1/transfer/$1 break;
+        proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $request_id;
+
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # Direct file/stream routes used by signed download links and media streaming.
+    location /files/ {
+        set $transfer_upstream backend-transfer;
+        rewrite ^/files/(.*) /v1/transfer/$1 break;
+        proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $request_id;
+
+        client_max_body_size 0;
         proxy_request_buffering off;
         proxy_buffering off;
         proxy_read_timeout 3600s;
@@ -107,12 +151,44 @@ server {
     }
 
     # Shared-folder data plane: guest download + stream by share token.
-    # Go registers these under /v1/folders/ (NOT /v1/transfer/), so rewrite
-    # to /v1/$1 — do not fold into the /transfer/ prefix.
     location /folders/ {
         set $transfer_upstream backend-transfer;
         rewrite ^/(.*) /v1/$1 break;
         proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $request_id;
+
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /v1/folders/ {
+        set $transfer_upstream backend-transfer;
+        proxy_pass http://$transfer_upstream:3001$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Request-ID $request_id;
+
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    location /api/v1/folders/ {
+        set $transfer_upstream backend-transfer;
+        rewrite ^/api/(.*) /$1 break;
+        proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -130,6 +206,7 @@ server {
         set $transfer_upstream backend-transfer;
         rewrite ^/public/(.*) /v1/transfer/public/$1 break;
         proxy_pass http://$transfer_upstream:3001;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -147,3 +224,46 @@ server {
         return 404;
     }
 }
+
+# BEGIN_S3_SERVER_BLOCK
+# ─── Optional S3 Full-Edge Server (${S3_DOMAIN}) ─────────────────────
+# Enabled by entrypoint-transfer-public.sh only when S3_DOMAIN is non-empty.
+# Proxies ALL S3 requests (`/` and `/:bucket/*`) directly to backend-transfer:3001:
+# Go serves GetObject/PutObject/HeadObject/UploadPart locally and forwards
+# lightweight metadata ops (ListBuckets, ListObjects, Multipart init/complete,
+# Delete, Copy) over the outbound gRPC tunnel to Core.
+server {
+    listen 80;
+    listen 443 ssl;
+    server_name ${S3_DOMAIN};
+    client_max_body_size 0;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    ssl_certificate     /etc/nginx/ssl/${S3_SSL_CERT_FILE};
+    ssl_certificate_key /etc/nginx/ssl/${S3_SSL_KEY_FILE};
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+    ssl_prefer_server_ciphers on;
+
+    location / {
+        set $transfer_upstream backend-transfer;
+        proxy_pass http://$transfer_upstream:3001$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_pass_request_headers on;
+
+        client_max_body_size 0;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
+# END_S3_SERVER_BLOCK

@@ -209,19 +209,38 @@ export class TelegramService implements OnModuleInit {
       this.bot.telegram as unknown as { token: string }
     ).token;
 
-    // Main bot MUST initialize — retry getMe() (Local Bot API server may not be
-    // up yet at boot). Fail-fast if it never comes up, so the service does not
-    // boot into a broken state where mainBotId stays 0 and every recovery 500s.
+    if (
+      !mainToken ||
+      mainToken === '000000:control-plane-placeholder' ||
+      !/^\d{5,20}:/.test(mainToken)
+    ) {
+      this.logger.log(
+        'TelegramService initialized in control-plane mode (no local env bot token; bots managed via TelegramBotVaultService)',
+      );
+      return;
+    }
+
     const mainBot = this.initBots[0];
-    const mainMe = await this.getMeWithRetry(mainBot, 'main bot');
-    const mainBotId = BigInt(mainMe.id);
-    this.botMap.set(mainBotId, mainBot);
-    this.botTokenMap.set(mainBotId, mainToken);
-    this.botIdList.push(mainBotId);
-    this.mainBotId = mainBotId;
-    this.logger.log(
-      `Bot 0 (main): id=${mainBotId}, username=@${mainMe.username}`,
-    );
+    try {
+      const mainMe = await mainBot.getMe();
+      const mainBotId = BigInt(mainMe.id);
+      this.botMap.set(mainBotId, mainBot);
+      this.botTokenMap.set(mainBotId, mainToken);
+      this.botIdList.push(mainBotId);
+      this.mainBotId = mainBotId;
+      this.logger.log(
+        `Bot 0 (main): id=${mainBotId}, username=@${mainMe.username}`,
+      );
+    } catch (err) {
+      const prefixId = BigInt(mainToken.split(':')[0]);
+      this.botMap.set(prefixId, mainBot);
+      this.botTokenMap.set(prefixId, mainToken);
+      this.botIdList.push(prefixId);
+      this.mainBotId = prefixId;
+      this.logger.warn(
+        `Main bot getMe() unreachable on control plane (${err instanceof Error ? err.message : String(err)}); registered fallback botId=${prefixId}`,
+      );
+    }
 
     // Extra upload bots are best-effort — a failure here only reduces upload
     // throughput; downloads/recovery still work via the main bot.

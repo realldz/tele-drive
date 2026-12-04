@@ -4,11 +4,14 @@ import {
   Logger,
   NotFoundException,
   BadRequestException,
+  Optional,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TelegramService, fetchWithRetry } from '../telegram/telegram.service';
 import { Readable, Transform } from 'stream';
+import type { ReadableStream as WebReadableStream } from 'stream/web';
 import type { Response } from 'express';
 import { CryptoService } from '../crypto/crypto.service';
 import { SettingsService } from '../settings/settings.service';
@@ -20,6 +23,11 @@ import type {
 import { TEMP_STORAGE } from '../common/temp-storage';
 import type { TempStorage } from '../common/temp-storage';
 import { buildTransferUrl } from '../common/transfer-url.util';
+import {
+  signTransferToken,
+  TransferNodeSchedulerService,
+  verifyTransferToken,
+} from '../transfer-node';
 import {
   computeTransferCacheHeaders,
   ifNoneMatchSatisfied,
@@ -45,7 +53,31 @@ export class TransferReadService {
     private readonly cryptoService: CryptoService,
     private readonly settingsService: SettingsService,
     @Inject(TEMP_STORAGE) private readonly tempStorage: TempStorage,
+    @Optional() private readonly nodeScheduler?: TransferNodeSchedulerService,
   ) {}
+
+  private getJwtSecret(): string {
+    return process.env.JWT_SECRET || 'default_jwt_secret';
+  }
+
+  private async selectTransferNodeForFile(file: {
+    status: string;
+    bufferNodeId?: string | null;
+  }): Promise<{ nodeId: string; publicUrl: string | null } | null> {
+    if (!this.nodeScheduler) return null;
+    const target = await this.nodeScheduler.resolveNodeForDownload({
+      status: file.status,
+      bufferNodeId: file.bufferNodeId,
+    });
+    if (!target && file.status !== 'complete' && file.bufferNodeId) {
+      throw new ServiceUnavailableException(
+        'Buffered file is temporarily unavailable while its transfer node reconnects',
+      );
+    }
+    return target
+      ? { nodeId: target.nodeId, publicUrl: target.publicUrl }
+      : null;
+  }
 
   async isMultiThreadEnabled(): Promise<boolean> {
     return this.settingsService.getCachedSetting(
@@ -189,6 +221,7 @@ export class TransferReadService {
   async generateDownloadToken(
     fileId: string,
     userId: string,
+    clientIp: string = '',
   ): Promise<{ url: string; expiresAt: string }> {
     const file = await this.prisma.fileRecord.findFirst({
       where: {
@@ -197,30 +230,39 @@ export class TransferReadService {
         status: { in: ['complete', 'buffered'] },
         deletedAt: null,
       },
-      select: { id: true },
+      select: { id: true, status: true, bufferNodeId: true },
     });
     if (!file) throw new NotFoundException('File not found');
 
+    const selectedNode = await this.selectTransferNodeForFile(file);
     const ttl = await this.getDownloadTtl();
     const exp = await this.getSignedTokenExpiry(ttl);
-    const token = this.cryptoService.createSignedToken(
-      fileId,
-      'u',
-      ttl,
-      userId,
-      exp,
+    const token = signTransferToken(
+      {
+        fid: fileId,
+        uid: userId,
+        ip: clientIp,
+        pur: 'download',
+        nid: selectedNode?.nodeId ?? '',
+        exp,
+      },
+      this.getJwtSecret(),
     );
     const expiresAt = new Date(exp * 1000).toISOString();
 
     this.logger.debug(
-      `Download token generated: fileId=${fileId}, userId=${userId}, ttl=${ttl}s`,
+      `Download token generated: fileId=${fileId}, userId=${userId}, nodeId=${selectedNode?.nodeId ?? 'default'}, ttl=${ttl}s`,
     );
-    return { url: buildTransferUrl(`/files/d/${token}`), expiresAt };
+    return {
+      url: buildTransferUrl(`/files/d/${token}`, selectedNode?.publicUrl),
+      expiresAt,
+    };
   }
 
   async generatePreviewToken(
     fileId: string,
     userId: string,
+    clientIp: string = '',
   ): Promise<{ url: string; expiresAt: string; ttl: number }> {
     const file = await this.prisma.fileRecord.findFirst({
       where: {
@@ -229,26 +271,31 @@ export class TransferReadService {
         status: { in: ['complete', 'buffered'] },
         deletedAt: null,
       },
-      select: { id: true },
+      select: { id: true, status: true, bufferNodeId: true },
     });
     if (!file) throw new NotFoundException('File not found');
 
+    const selectedNode = await this.selectTransferNodeForFile(file);
     const ttl = await this.getPreviewTtl();
     const exp = await this.getSignedTokenExpiry(ttl);
-    const token = this.cryptoService.createSignedToken(
-      fileId,
-      'p',
-      ttl,
-      userId,
-      exp,
+    const token = signTransferToken(
+      {
+        fid: fileId,
+        uid: userId,
+        ip: clientIp,
+        pur: 'preview',
+        nid: selectedNode?.nodeId ?? '',
+        exp,
+      },
+      this.getJwtSecret(),
     );
     const expiresAt = new Date(exp * 1000).toISOString();
 
     this.logger.debug(
-      `Preview token generated: fileId=${fileId}, userId=${userId}, ttl=${ttl}s`,
+      `Preview token generated: fileId=${fileId}, userId=${userId}, nodeId=${selectedNode?.nodeId ?? 'default'}, ttl=${ttl}s`,
     );
     return {
-      url: buildTransferUrl(`/files/p/${token}`),
+      url: buildTransferUrl(`/files/p/${token}`, selectedNode?.publicUrl),
       expiresAt,
       ttl,
     };
@@ -256,12 +303,14 @@ export class TransferReadService {
 
   async generateShareDownloadToken(
     shareToken: string,
+    clientIp: string = '',
   ): Promise<{ url: string; expiresAt: string }> {
     const file = await this.prisma.fileRecord.findUnique({
       where: { shareToken },
       select: {
         id: true,
         status: true,
+        bufferNodeId: true,
         deletedAt: true,
         visibility: true,
       },
@@ -273,26 +322,35 @@ export class TransferReadService {
       throw new BadRequestException('File upload not completed yet');
     }
 
+    const selectedNode = await this.selectTransferNodeForFile(file);
     const ttl = await this.getDownloadTtl();
     const exp = await this.getSignedTokenExpiry(ttl);
-    const token = this.cryptoService.createSignedToken(
-      file.id,
-      's',
-      ttl,
-      undefined,
-      exp,
+    const token = signTransferToken(
+      {
+        fid: file.id,
+        st: shareToken,
+        ip: clientIp,
+        pur: 'download',
+        nid: selectedNode?.nodeId ?? '',
+        exp,
+      },
+      this.getJwtSecret(),
     );
     const expiresAt = new Date(exp * 1000).toISOString();
 
     this.logger.debug(
-      `Share download token generated: shareToken=${shareToken}, fileId=${file.id}, ttl=${ttl}s`,
+      `Share download token generated: shareToken=${shareToken}, fileId=${file.id}, nodeId=${selectedNode?.nodeId ?? 'default'}`,
     );
-    return { url: buildTransferUrl(`/files/d/${token}`), expiresAt };
+    return {
+      url: buildTransferUrl(`/files/d/${token}`, selectedNode?.publicUrl),
+      expiresAt,
+    };
   }
 
   async generateSharePreviewToken(
     shareToken: string,
     viewerId?: string,
+    clientIp: string = '',
   ): Promise<{ url: string; expiresAt: string; ttl: number }> {
     const file = await this.prisma.fileRecord.findFirst({
       where: {
@@ -301,39 +359,88 @@ export class TransferReadService {
         deletedAt: null,
         status: { in: ['complete', 'buffered'] },
       },
-      select: { id: true },
+      select: { id: true, status: true, bufferNodeId: true },
     });
     if (!file) throw new NotFoundException('Shared file not found');
 
+    const selectedNode = await this.selectTransferNodeForFile(file);
     const ttl = await this.getPreviewTtl();
     const exp = await this.getSignedTokenExpiry(ttl);
-    const token = this.cryptoService.createSignedToken(
-      file.id,
-      'sp',
-      ttl,
-      viewerId,
-      exp,
+    const token = signTransferToken(
+      {
+        fid: file.id,
+        uid: viewerId ?? '',
+        st: shareToken,
+        ip: clientIp,
+        pur: 'preview',
+        nid: selectedNode?.nodeId ?? '',
+        exp,
+      },
+      this.getJwtSecret(),
     );
 
-    this.logger.debug(
-      `Share preview token generated: fileId=${file.id}, viewerId=${viewerId || 'guest'}, ttl=${ttl}s`,
-    );
     return {
-      url: buildTransferUrl(`/files/p/${token}`),
+      url: buildTransferUrl(`/files/p/${token}`, selectedNode?.publicUrl),
       expiresAt: new Date(exp * 1000).toISOString(),
       ttl,
     };
   }
 
+  async resolveDirectStreamUrl(
+    fileId: string,
+    ownerUserId?: string,
+    clientIp: string = '',
+  ): Promise<string> {
+    const file = await this.prisma.fileRecord.findFirst({
+      where: {
+        id: fileId,
+        ...(ownerUserId
+          ? { userId: ownerUserId }
+          : { visibility: 'PUBLIC_LINK' as const }),
+        status: { in: ['complete', 'buffered'] },
+        deletedAt: null,
+      },
+      select: { id: true, status: true, bufferNodeId: true },
+    });
+    if (!file) throw new NotFoundException('File not found');
+
+    const selectedNode = await this.selectTransferNodeForFile(file);
+    const ttl = await this.getStreamTtl();
+    const exp = await this.getSignedTokenExpiry(ttl);
+    const token = signTransferToken(
+      {
+        fid: file.id,
+        uid: ownerUserId ?? '',
+        ip: clientIp,
+        pur: 'preview',
+        nid: selectedNode?.nodeId ?? '',
+        exp,
+      },
+      this.getJwtSecret(),
+    );
+    return buildTransferUrl(`/files/p/${token}`, selectedNode?.publicUrl);
+  }
+
   async downloadBySignedToken(signedToken: string): Promise<DownloadInfo> {
-    const payload = this.cryptoService.verifySignedToken(signedToken);
-    if (!payload || !['u', 's', 'sf'].includes(payload.t)) {
+    const stateless = verifyTransferToken(signedToken, this.getJwtSecret());
+    const legacy = stateless
+      ? null
+      : this.cryptoService.verifySignedToken(signedToken);
+
+    const fid =
+      stateless?.pur === 'download'
+        ? stateless.fid
+        : legacy && ['u', 's', 'sf'].includes(legacy.t)
+          ? legacy.fid
+          : null;
+
+    if (!fid) {
       throw new UnauthorizedException('Invalid or expired download link');
     }
 
     const fileRecord = await this.prisma.fileRecord.findFirst({
       where: {
-        id: payload.fid,
+        id: fid,
         status: { in: ['complete', 'buffered'] },
         deletedAt: null,
       },
@@ -345,6 +452,27 @@ export class TransferReadService {
   }
 
   async previewBySignedToken(signedToken: string): Promise<DownloadInfo> {
+    const stateless = verifyTransferToken(signedToken, this.getJwtSecret());
+    if (
+      stateless &&
+      (stateless.pur === 'preview' || stateless.pur === 'stream')
+    ) {
+      const ownerPreview = Boolean(stateless.uid && !stateless.st);
+      const sharePreview = Boolean(stateless.st);
+      const fileRecord = await this.prisma.fileRecord.findFirst({
+        where: {
+          id: stateless.fid,
+          ...(ownerPreview ? { userId: stateless.uid } : {}),
+          ...(sharePreview ? { visibility: 'PUBLIC_LINK' as const } : {}),
+          status: { in: ['complete', 'buffered'] },
+          deletedAt: null,
+        },
+        include: { chunks: { orderBy: { chunkIndex: 'asc' } } },
+      });
+      if (!fileRecord) throw new NotFoundException('File not found');
+      return this.getDownloadMetadata(fileRecord);
+    }
+
     const payload = this.cryptoService.verifySignedToken(signedToken);
     const ownerPreview = payload?.t === 'p' && !!payload.uid;
     const sharePreview = payload?.t === 'sp';
@@ -558,8 +686,10 @@ export class TransferReadService {
           where: { id: chunkDbId },
           data: { telegramFileId: newFileId, botId: newBotId },
         })
-        .catch((e) =>
-          this.logger.warn(`Failed to update recovered chunk: ${e.message}`),
+        .catch((e: unknown) =>
+          this.logger.warn(
+            `Failed to update recovered chunk: ${e instanceof Error ? e.message : String(e)}`,
+          ),
         );
     }
     return this.telegram.getFileLink(newFileId, newBotId, context);
@@ -575,8 +705,8 @@ export class TransferReadService {
   ): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       const rawStream =
-        typeof (fetchBody as any).getReader === 'function'
-          ? Readable.fromWeb(fetchBody as any)
+        'getReader' in fetchBody && typeof fetchBody.getReader === 'function'
+          ? Readable.fromWeb(fetchBody as unknown as WebReadableStream)
           : (fetchBody as Readable);
       rawStream.on('error', (err) => {
         if (!res.destroyed) res.end();
@@ -776,7 +906,9 @@ export class TransferReadService {
               `Failed to fetch chunk ${i + 1}/${totalChunks} from Telegram`,
             );
           }
-          chunkStream = Readable.fromWeb(fetchRes.body as any);
+          chunkStream = Readable.fromWeb(
+            fetchRes.body as unknown as WebReadableStream,
+          );
         }
 
         await this.pipeStreamToResponse(chunkStream, res, {
@@ -1047,7 +1179,9 @@ export class TransferReadService {
           });
           if (!fetchRes.ok || !fetchRes.body)
             throw new Error('Fetch chunk error');
-          chunkStream = Readable.fromWeb(fetchRes.body as any);
+          chunkStream = Readable.fromWeb(
+            fetchRes.body as unknown as WebReadableStream,
+          );
         }
 
         await this.pipeStreamToResponse(chunkStream, res, {

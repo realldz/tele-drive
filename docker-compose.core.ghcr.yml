@@ -7,11 +7,11 @@
 #   docker compose --env-file .env.core \
 #     -f docker-compose.core.yml -f docker-compose.core.ghcr.yml up -d
 #
-# --env-file is mandatory: compose only auto-loads ./.env, so ${GO_HOST},
-# ${CORE_PRIVATE_IP}, ${REDIS_PASSWORD}, ... would resolve empty without it.
+# --env-file is mandatory: compose only auto-loads ./.env, so ${REDIS_PASSWORD},
+# ${APP_DOMAIN}, ... would resolve empty without it.
 #
-# The Go data plane on the other host uses docker-compose.transfer.ghcr.yml with
-# the SAME TELE_DRIVE_IMAGE_TAG, so both hosts run one consistent release.
+# Deploy Transfer Node VPS hosts with docker-compose.transfer.ghcr.yml using the
+# SAME TELE_DRIVE_IMAGE_TAG so Core and all Transfer Nodes stay version-aligned.
 
 services:
   backend-core:

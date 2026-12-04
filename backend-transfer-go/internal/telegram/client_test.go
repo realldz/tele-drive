@@ -7,111 +7,84 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
-
-	"github.com/redis/go-redis/v9"
 )
 
-func TestTelegramClient(t *testing.T) {
-	// 1. Create mock Telegram HTTP server
+func TestTelegramClient_InitUploadRecoverDeleteAndHotReload(t *testing.T) {
+	var getMeCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 
-		// Route based on request path
-		if strings.HasSuffix(r.URL.Path, "/getMe") {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			getMeCalls.Add(1)
 			if strings.Contains(r.URL.Path, "/botmock_main_token/") {
-				w.Write([]byte(`{"ok":true,"result":{"id":12345,"is_bot":true,"username":"MockBot"}}`))
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"id":12345,"is_bot":true,"username":"MockBot"}}`))
 			} else {
-				w.Write([]byte(`{"ok":true,"result":{"id":67890,"is_bot":true,"username":"MockBot2"}}`))
+				_, _ = w.Write([]byte(`{"ok":true,"result":{"id":67890,"is_bot":true,"username":"MockBot2"}}`))
 			}
-		} else if strings.HasSuffix(r.URL.Path, "/getFile") {
-			w.Write([]byte(`{"ok":true,"result":{"file_id":"mock_file_id","file_size":100,"file_path":"documents/mock.dat"}}`))
-		} else if strings.HasSuffix(r.URL.Path, "/sendDocument") {
-			w.Write([]byte(`{"ok":true,"result":{"message_id":54321,"document":{"file_id":"new_mock_file_id","file_name":"test.txt","file_size":11}}}`))
-		} else if strings.HasSuffix(r.URL.Path, "/deleteMessage") {
-			w.Write([]byte(`{"ok":true,"result":true}`))
-		} else if strings.HasSuffix(r.URL.Path, "/forwardMessage") {
-			w.Write([]byte(`{"ok":true,"result":{"message_id":9999,"document":{"file_id":"forwarded_file_id","file_name":"test.txt","file_size":11}}}`))
-		} else {
+		case strings.HasSuffix(r.URL.Path, "/getFile"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"file_id":"mock_file_id","file_size":100,"file_path":"documents/mock.dat"}}`))
+		case strings.HasSuffix(r.URL.Path, "/sendDocument"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":54321,"document":{"file_id":"new_mock_file_id","file_name":"test.txt","file_size":11}}}`))
+		case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+		case strings.HasSuffix(r.URL.Path, "/forwardMessage"):
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":9999,"document":{"file_id":"forwarded_file_id","file_name":"test.txt","file_size":11}}}`))
+		default:
 			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"ok":false,"description":"Not Found"}`))
+			_, _ = w.Write([]byte(`{"ok":false,"description":"Not Found"}`))
 		}
 	}))
 	defer server.Close()
 
 	ctx := context.Background()
-	rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
-	defer rdb.Close()
-
-	// 2. Initialize TelegramClient pointing to mock server
-	client := NewTelegramClient(server.URL, "-10012345678", "mock_main_token", rdb, 18)
-
-	err := client.Init(ctx, []string{"mock_extra_token"})
-	if err != nil {
-		t.Fatalf("Failed to init client: %v", err)
+	client := NewTelegramClient(server.URL, "-10012345678", "mock_main_token", nil)
+	if err := client.Init(ctx, []string{"mock_extra_token"}); err != nil {
+		t.Fatalf("Init failed: %v", err)
+	}
+	if client.BotCount() != 2 || !client.IsHealthy() {
+		t.Fatalf("expected 2 healthy bots, count=%d", client.BotCount())
 	}
 
-	if client.mainBot.ID != 12345 {
-		t.Errorf("Expected main bot ID to be 12345, got %d", client.mainBot.ID)
-	}
-
-	// 3. Test getFileLink
 	link, err := client.GetFileLink(ctx, "mock_file_id", 12345)
 	if err != nil {
-		t.Fatalf("Failed to get file link: %v", err)
+		t.Fatalf("GetFileLink failed: %v", err)
 	}
 	expectedLink := fmt.Sprintf("%s/file/botmock_main_token/documents/mock.dat", server.URL)
 	if link != expectedLink {
-		t.Errorf("Expected link %s, got %s", expectedLink, link)
+		t.Fatalf("link = %q, want %q", link, expectedLink)
 	}
 
-	// Test caching: query again, should hit the cache immediately
-	link2, err := client.GetFileLink(ctx, "mock_file_id", 12345)
+	// UploadFile works without Redis via local slot fallback.
+	content := []byte("hello world")
+	fileID, msgID, botID, err := client.UploadFile(ctx, bytes.NewReader(content), "test.txt", int64(len(content)))
 	if err != nil {
-		t.Fatalf("Failed to get cached file link: %v", err)
+		t.Fatalf("UploadFile failed: %v", err)
 	}
-	if link2 != expectedLink {
-		t.Errorf("Expected cached link %s, got %s", expectedLink, link2)
-	}
-
-	// 4. Test upload file
-	// Verify that we can bypass rate limiting in test or skip if Redis is not running
-	_, pingErr := rdb.Ping(ctx).Result()
-	if pingErr != nil {
-		t.Log("Redis is down; skipping upload test that requires bot slot acquisition")
-	} else {
-		content := []byte("hello world")
-		buf := bytes.NewReader(content)
-		fileID, msgID, botID, err := client.UploadFile(ctx, buf, "test.txt", int64(len(content)))
-		if err != nil {
-			t.Fatalf("Failed to upload file: %v", err)
-		}
-		if fileID != "new_mock_file_id" {
-			t.Errorf("Expected uploaded file ID to be new_mock_file_id, got %s", fileID)
-		}
-		if msgID != 54321 {
-			t.Errorf("Expected uploaded message ID to be 54321, got %d", msgID)
-		}
-		if botID != 12345 {
-			t.Errorf("Expected uploaded bot ID to be 12345, got %d", botID)
-		}
+	if fileID != "new_mock_file_id" || msgID != 54321 || (botID != 12345 && botID != 67890) {
+		t.Fatalf("unexpected UploadFile result: (%q, %d, %d)", fileID, msgID, botID)
 	}
 
-	// 5. Test recover file
-	recFileID, recBotID, err := client.RecoverFileID(ctx, 54321)
-	if err != nil {
-		t.Fatalf("Failed to recover file ID: %v", err)
+	// Hot-reload via ApplyBotSnapshot with pre-resolved BotID must NOT call getMe!
+	beforeCalls := getMeCalls.Load()
+	if err := client.ApplyBotSnapshot(ctx, "-100999", []BotSnapshot{
+		{BotID: 99999, Username: "HotBot", Token: "99999:secret", IsMain: true, IsUploadEnabled: true},
+	}); err != nil {
+		t.Fatalf("ApplyBotSnapshot failed: %v", err)
 	}
-	if recFileID != "forwarded_file_id" {
-		t.Errorf("Expected recovered file ID to be forwarded_file_id, got %s", recFileID)
+	if getMeCalls.Load() != beforeCalls {
+		t.Fatalf("ApplyBotSnapshot with non-zero BotID should not call getMe (before=%d after=%d)", beforeCalls, getMeCalls.Load())
 	}
-	if recBotID != 12345 {
-		t.Errorf("Expected recovered bot ID to be 12345, got %d", recBotID)
+	if client.BotCount() != 1 {
+		t.Fatalf("BotCount after hot-reload = %d, want 1", client.BotCount())
 	}
 
-	// 6. Test delete message
-	err = client.DeleteMessage(ctx, 54321, 12345)
-	if err != nil {
-		t.Fatalf("Failed to delete message: %v", err)
+	if _, _, err := client.RecoverFileID(ctx, 54321); err != nil {
+		t.Fatalf("RecoverFileID failed: %v", err)
+	}
+	if err := client.DeleteMessage(ctx, 54321, 99999); err != nil {
+		t.Fatalf("DeleteMessage failed: %v", err)
 	}
 }

@@ -15,7 +15,7 @@ export class AdminDashboardService {
       totalTrashFolders,
       totalUploadsInProgress,
       totalS3Credentials,
-      users,
+      quotaTotals,
       topUsersByUsage,
     ] = await Promise.all([
       this.prisma.user.count(),
@@ -24,10 +24,15 @@ export class AdminDashboardService {
       this.prisma.folder.count({ where: { deletedAt: null } }),
       this.prisma.fileRecord.count({ where: { deletedAt: { not: null } } }),
       this.prisma.folder.count({ where: { deletedAt: { not: null } } }),
-      this.prisma.fileRecord.count({ where: { status: 'uploading' } }),
+      this.prisma.fileRecord.count({
+        where: {
+          status: { in: ['uploading', 'buffered'] },
+          deletedAt: null,
+        },
+      }),
       this.prisma.s3Credential.count({ where: { isActive: true } }),
-      this.prisma.user.findMany({
-        select: {
+      this.prisma.user.aggregate({
+        _sum: {
           usedSpace: true,
           quota: true,
         },
@@ -40,16 +45,15 @@ export class AdminDashboardService {
           username: true,
           usedSpace: true,
           quota: true,
+          dailyBandwidthUsed: true,
+          dailyBandwidthLimit: true,
           role: true,
         },
       }),
     ]);
 
-    const totalUsedSpace = users.reduce(
-      (sum, user) => sum + user.usedSpace,
-      0n,
-    );
-    const totalQuota = users.reduce((sum, user) => sum + user.quota, 0n);
+    const totalUsedSpace = quotaTotals._sum.usedSpace ?? 0n;
+    const totalQuota = quotaTotals._sum.quota ?? 0n;
 
     return {
       totalUsers,

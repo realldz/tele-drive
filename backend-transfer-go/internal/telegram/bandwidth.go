@@ -29,10 +29,7 @@ type BandwidthReporter interface {
 	ReportBandwidth(report *BandwidthReport)
 }
 
-// BandwidthLimitError is returned by CheckAndLockBandwidth when a quota tier
-// rejects the request. Handlers map it to HTTP 429 (XML for S3, JSON for web)
-// and surface Code + ResetAt to the client. errors.As recovers it from the
-// error chain returned through ServeDownload.
+// BandwidthLimitError is returned by CheckAndLockBandwidth when a quota tier rejects the request.
 type BandwidthLimitError struct {
 	Code    string // USER_BANDWIDTH_LIMIT | GUEST_BANDWIDTH_LIMIT | FILE_DOWNLOAD_LIMIT | FILE_BANDWIDTH_LIMIT
 	ResetAt string // ISO8601; may be empty
@@ -42,8 +39,6 @@ func (e *BandwidthLimitError) Error() string {
 	return fmt.Sprintf("BANDWIDTH_LIMIT:%s:%s", e.Code, e.ResetAt)
 }
 
-// AsBandwidthLimitError extracts a *BandwidthLimitError from an error chain,
-// returning (err, true) when present. Handlers use it to detect the 429 case.
 func AsBandwidthLimitError(err error) (*BandwidthLimitError, bool) {
 	var ble *BandwidthLimitError
 	if errors.As(err, &ble) {
@@ -70,22 +65,16 @@ func resolveUserId(c echo.Context) string {
 	return ""
 }
 
-func userQuotaKey(userID string) string {
-	return fmt.Sprintf("user:%s:quota", userID)
-}
-
-// CheckAndLockBandwidth enforces all three quota tiers (user/guest daily +
-// per-file) via the QuotaResolver and, when allowed, optimistically locks the
-// daily tier. Returns a *BandwidthLimitError when a tier rejects the request,
-// nil-error + lock when allowed. Bandwidth disabled or no resolver → pass-through.
-func (d *Downloader) CheckAndLockBandwidth(c echo.Context, fileID string, fileSize int64, estimatedSize int64, hasRangeHeader bool) (*BandwidthLock, error) {
+// CheckAndLockBandwidth enforces all three quota tiers via the in-memory QuotaResolver.
+func (d *Downloader) CheckAndLockBandwidth(c echo.Context, fileID string, _ int64, estimatedSize int64, hasRangeHeader bool) (*BandwidthLock, error) {
 	userID := resolveUserId(c)
 	ip := c.RealIP()
+	countDownload := !hasRangeHeader
 
 	if d.bandwidthEnabled && d.quotaResolver != nil {
 		ctx := context.WithValue(c.Request().Context(), quotaRequestIDKey,
 			c.Response().Header().Get("X-Request-ID"))
-		decision := d.quotaResolver.CheckAndLock(ctx, userID, ip, fileID, estimatedSize)
+		decision := d.quotaResolver.CheckAndReserve(ctx, userID, ip, fileID, estimatedSize, countDownload)
 		if !decision.Allowed {
 			return nil, &BandwidthLimitError{Code: decision.Code, ResetAt: decision.ResetAt}
 		}
@@ -97,28 +86,19 @@ func (d *Downloader) CheckAndLockBandwidth(c echo.Context, fileID string, fileSi
 		IP:            ip,
 		EstimatedSize: estimatedSize,
 		RequiresReset: false,
-		CountDownload: !hasRangeHeader,
+		CountDownload: countDownload,
 	}, nil
 }
 
-// RefundAndReconcile returns over-locked bytes to the daily hash and reports
-// actual usage for DB reconciliation. The daily refund targets the user hash
-// (user:{id}:quota) or, for guests, the guest hash (guest:{ip}:quota) — the
-// QuotaResolver locked whichever applies. Reporting runs for guests too: the
-// per-file FileRecord counters still update (NestJS no-ops the empty-userId
-// row), so a file's bandwidthUsed24h/downloads24h reflect anonymous traffic.
+// RefundAndReconcile refunds unused bytes to the in-memory QuotaResolver and queues
+// actual usage for asynchronous Core DB reconciliation.
 func (d *Downloader) RefundAndReconcile(lock *BandwidthLock, actualBytes int64) {
 	if lock.UserID == "" && lock.IP == "" {
 		return
 	}
 
-	ctx := context.Background()
-	if refund := lock.EstimatedSize - actualBytes; refund > 0 {
-		key := userQuotaKey(lock.UserID)
-		if lock.UserID == "" {
-			key = guestQuotaCacheKey(lock.IP)
-		}
-		d.RedisClient.HIncrBy(ctx, key, "dailyBandwidthUsed", -refund)
+	if refund := lock.EstimatedSize - actualBytes; refund > 0 && d.quotaResolver != nil {
+		d.quotaResolver.Refund(lock.UserID, lock.IP, lock.FileID, refund)
 	}
 
 	if d.batchReporter != nil {

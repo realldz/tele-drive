@@ -1,18 +1,17 @@
-# ─── Pull-only overlay: run the images published by CI (data-plane host) ─────
-# Multi-host Go data plane (docker-compose.transfer.yml) using the prebuilt
-# images instead of building from source.
+# ─── Pull-only overlay: run the images published by CI (Transfer Node VPS) ──
+# Standalone Transfer Node (docker-compose.transfer.yml) using prebuilt GHCR images
+# instead of building from source.
 #
 #   docker compose --env-file .env.transfer \
 #     -f docker-compose.transfer.yml -f docker-compose.transfer.ghcr.yml pull
 #   docker compose --env-file .env.transfer \
 #     -f docker-compose.transfer.yml -f docker-compose.transfer.ghcr.yml up -d
 #
-# --env-file is mandatory: compose only auto-loads ./.env, so ${CORE_HOST},
-# ${GO_PRIVATE_IP}, ${TRANSFER_DOMAIN}, ${REDIS_PASSWORD}, ... would resolve empty.
+# --env-file is mandatory: compose only auto-loads ./.env, so ${CORE_TUNNEL_URL},
+# ${NODE_TOKEN}, ${TRANSFER_DOMAIN}, ${TELEGRAM_API_ID}, ... would resolve empty.
 #
-# This host must run the SAME TELE_DRIVE_IMAGE_TAG as the control-plane host
-# (docker-compose.core.ghcr.yml) — mixed tags mean a Go/NestJS version skew over
-# gRPC.
+# Keep TELE_DRIVE_IMAGE_TAG aligned with the control-plane host
+# (docker-compose.core.ghcr.yml).
 
 services:
   backend-transfer:

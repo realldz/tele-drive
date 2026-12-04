@@ -3,12 +3,11 @@ package queue
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
 type ChunkJob struct {
@@ -28,45 +27,87 @@ type WorkerPool struct {
 	jobs         chan ChunkJob
 	delayedQueue chan ChunkJob
 	processor    *UploadWorker
+	outstanding  *OutstandingTracker
 	logger       *slog.Logger
 	ctx          context.Context
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
 	activeJobs   atomic.Int32
-	workerCount  int
+	delayedItems atomic.Int32
 
-	// Per-file outstanding-chunk counter lives in Redis (see outstanding_counter.go),
-	// not an in-memory map: chunk uploads and the completing flushAndConfirm reach
-	// DIFFERENT instances, so the count must be shared. The success-path decrement is
-	// owned by BatchReporter (at durable flush), not this pool — see the invariant in
-	// outstanding_counter.go.
-	rdb *redis.Client
+	resizeMu    sync.Mutex
+	workerStops []chan struct{}
+	nextID      int
+	stopped     bool
 }
 
-func NewWorkerPool(size int, processor *UploadWorker, rdb *redis.Client, logger *slog.Logger) *WorkerPool {
+func NewWorkerPool(size int, processor *UploadWorker, outstanding *OutstandingTracker, logger *slog.Logger) *WorkerPool {
+	if size <= 0 {
+		size = 1
+	}
+	if outstanding == nil {
+		outstanding = NewOutstandingTracker()
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	pool := &WorkerPool{
 		jobs:         make(chan ChunkJob, 1000),
 		delayedQueue: make(chan ChunkJob, 1000),
 		processor:    processor,
+		outstanding:  outstanding,
 		logger:       logger,
 		ctx:          ctx,
 		cancel:       cancel,
-		rdb:          rdb,
-		workerCount:  size,
 	}
 
-	// Start delayed queue manager
 	pool.wg.Add(1)
 	go pool.manageDelayedQueue()
 
-	// Start workers
-	for i := 0; i < size; i++ {
-		pool.wg.Add(1)
-		go pool.worker(i)
+	pool.Resize(size)
+	return pool
+}
+
+// Resize dynamically adjusts the number of concurrent upload worker goroutines
+// at runtime (e.g. when ConfigSnapshot updates worker_pool_size).
+func (p *WorkerPool) Resize(newSize int) {
+	if newSize <= 0 {
+		return
 	}
 
-	return pool
+	p.resizeMu.Lock()
+	defer p.resizeMu.Unlock()
+	if p.stopped {
+		return
+	}
+
+	cur := len(p.workerStops)
+	if newSize == cur {
+		return
+	}
+
+	if newSize > cur {
+		for len(p.workerStops) < newSize {
+			stopCh := make(chan struct{})
+			id := p.nextID
+			p.nextID++
+			p.workerStops = append(p.workerStops, stopCh)
+			p.wg.Add(1)
+			go p.worker(id, stopCh)
+		}
+	} else {
+		for len(p.workerStops) > newSize {
+			last := len(p.workerStops) - 1
+			stopCh := p.workerStops[last]
+			p.workerStops = p.workerStops[:last]
+			close(stopCh)
+		}
+	}
+
+	if cur > 0 {
+		p.logger.Info("worker_pool.resized", "from", cur, "to", newSize)
+	}
 }
 
 func (p *WorkerPool) AddJob(job ChunkJob) error {
@@ -76,17 +117,14 @@ func (p *WorkerPool) AddJob(job ChunkJob) error {
 
 	select {
 	case p.jobs <- job:
-		// INCR only after the job is safely queued, so a full-channel reject needs no
-		// rollback. The matching success-path DECR happens in BatchReporter at durable
-		// flush; failure/discard branches DECR in worker().
-		incrOutstanding(p.ctx, p.rdb, p.logger, job.FileID)
+		p.outstanding.Incr(job.FileID)
 		return nil
 	default:
 		return ErrBufferFull
 	}
 }
 
-func (p *WorkerPool) worker(id int) {
+func (p *WorkerPool) worker(id int, stopCh <-chan struct{}) {
 	defer p.wg.Done()
 
 	for {
@@ -94,59 +132,52 @@ func (p *WorkerPool) worker(id int) {
 		case <-p.ctx.Done():
 			p.logger.Info("Worker stopping", "id", id)
 			return
+		case <-stopCh:
+			p.logger.Info("Worker scaled down", "id", id)
+			return
 		case job := <-p.jobs:
 			p.activeJobs.Add(1)
-			
 			err := p.processor.ProcessInternalChunk(p.ctx, job)
-			
+
 			if err != nil {
-				// Retry logic
 				if job.Attempt < 5 {
 					p.logger.Warn("Upload failed, scheduling retry", "chunkId", job.ID, "attempt", job.Attempt+1, "error", err)
 					job.Attempt++
 					select {
 					case p.delayedQueue <- job:
 					default:
-						// Discarded before reaching the reporter — this chunk never gets a
-						// durable-flush DECR, so DECR here to keep the invariant.
 						p.logger.Error("Delayed queue full, discarding retry", "chunkId", job.ID)
 						p.processor.ReportFailure(job.FileID, job.ChunkIndex, "delayed_queue_full")
-						decrOutstanding(p.ctx, p.rdb, p.logger, job.FileID, 1)
+						p.outstanding.Decr(job.FileID, 1)
 					}
 				} else {
-					// Permanent failure — never reaches the reporter, so DECR here.
 					p.logger.Error("Upload permanently failed", "chunkId", job.ID, "error", err)
 					p.processor.ReportFailure(job.FileID, job.ChunkIndex, err.Error())
-					decrOutstanding(p.ctx, p.rdb, p.logger, job.FileID, 1)
+					p.outstanding.Decr(job.FileID, 1)
 				}
+			} else if !job.IsChunked {
+				// Non-chunked files report synchronously via ReportFileComplete rather than
+				// BatchReporter, so decrement outstanding directly on completion here.
+				p.outstanding.Decr(job.FileID, 1)
 			}
-			// Success path intentionally does NOT decrement here: the chunk is on
-			// Telegram but only QUEUED in the BatchReporter, not yet durable in the
-			// NestJS DB. The matching DECR happens in BatchReporter.Flush once the
-			// result is confirmed persisted, so a cross-instance flushAndConfirm never
-			// sees the chunk fall out of both `completed` and `outstanding`.
 
 			p.activeJobs.Add(-1)
 		}
 	}
 }
 
-// OutstandingForFile returns the number of buffered chunks for a file that are
-// accepted but not yet durably persisted in the NestJS DB (queued, in-flight, or
-// awaiting retry). Backed by a shared Redis counter so every instance sees the
-// same number regardless of which instance the chunk uploads or the gRPC
-// flushAndConfirm landed on. FlushAndConfirm adds this to the chunks already
-// landed on Telegram to compute how many the client has handed over in total.
+// OutstandingForFile returns the number of buffered chunks for fileID accepted on
+// this node that are not yet durably persisted in Core's DB.
 func (p *WorkerPool) OutstandingForFile(fileID string) int32 {
-	return getOutstanding(p.ctx, p.rdb, p.logger, fileID)
+	return p.outstanding.Get(fileID)
 }
 
 func (p *WorkerPool) manageDelayedQueue() {
 	defer p.wg.Done()
-	
+
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
-	
+
 	type delayedItem struct {
 		job ChunkJob
 		at  time.Time
@@ -160,11 +191,11 @@ func (p *WorkerPool) manageDelayedQueue() {
 		case job := <-p.delayedQueue:
 			delay := time.Duration(1<<job.Attempt) * time.Second
 			delayed = append(delayed, delayedItem{job: job, at: time.Now().Add(delay)})
-			
+			p.delayedItems.Store(int32(len(delayed)))
+
 		case <-ticker.C:
 			now := time.Now()
 			var remaining []delayedItem
-
 			for _, item := range delayed {
 				if now.After(item.at) {
 					select {
@@ -177,21 +208,23 @@ func (p *WorkerPool) manageDelayedQueue() {
 				}
 			}
 			delayed = remaining
+			p.delayedItems.Store(int32(len(delayed)))
 		}
 	}
 }
 
 func (p *WorkerPool) Stop() {
+	p.resizeMu.Lock()
+	p.stopped = true
+	p.resizeMu.Unlock()
 	p.cancel()
 }
 
 func (p *WorkerPool) WaitForCompletion(timeout time.Duration) {
 	done := make(chan struct{})
-
 	go func() {
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
-
 		for {
 			if p.activeJobs.Load() == 0 {
 				close(done)
@@ -210,7 +243,10 @@ func (p *WorkerPool) WaitForCompletion(timeout time.Duration) {
 }
 
 func (p *WorkerPool) Size() int {
-	return p.workerCount
+	p.resizeMu.Lock()
+	n := len(p.workerStops)
+	p.resizeMu.Unlock()
+	return n
 }
 
 func (p *WorkerPool) GetJobs() chan ChunkJob {
@@ -226,5 +262,5 @@ func (p *WorkerPool) PendingCount() int {
 }
 
 func (p *WorkerPool) DelayedCount() int {
-	return len(p.delayedQueue)
+	return len(p.delayedQueue) + int(p.delayedItems.Load())
 }

@@ -1,29 +1,15 @@
 import { Module } from '@nestjs/common';
+import { BandwidthModule } from '../common/bandwidth.module';
+import { FolderModule } from '../folder/folder.module';
+import { PrismaModule } from '../prisma/prisma.module';
+import { TransferNodeModule } from '../transfer-node/transfer-node.module';
 import { DownloadZipController } from './download-zip.controller';
 import { DownloadZipService } from './download-zip.service';
-import { DownloadZipProcessor } from './download-zip.processor';
-import { TelegramModule } from '../telegram/telegram.module';
-import { CryptoModule } from '../crypto/crypto.module';
-import { SettingsModule } from '../settings/settings.module';
-import { TempStorageModule } from '../common/temp-storage/temp-storage.module';
-import { QueueModule } from '../queue';
-import { FileModule } from '../file/file.module';
-import { FolderModule } from '../folder/folder.module';
-import { BandwidthModule } from '../common/bandwidth.module';
 
 @Module({
-  imports: [
-    TelegramModule,
-    CryptoModule,
-    SettingsModule,
-    TempStorageModule,
-    QueueModule,
-    FileModule,
-    FolderModule,
-    BandwidthModule,
-  ],
+  imports: [PrismaModule, FolderModule, BandwidthModule, TransferNodeModule],
   controllers: [DownloadZipController],
-  providers: [DownloadZipService, DownloadZipProcessor],
+  providers: [DownloadZipService],
   exports: [DownloadZipService],
 })
 export class DownloadZipModule {}

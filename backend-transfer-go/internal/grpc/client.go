@@ -2,77 +2,182 @@ package grpc
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
+	"io"
 	"log/slog"
 	"time"
 
 	pb "github.com/realldz/tele-drive/backend-transfer-go/internal/grpc/proto"
+	"github.com/realldz/tele-drive/backend-transfer-go/internal/tunnel"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 )
 
-// CoreTLSConfig carries the mTLS material the client presents to NestJS. When
-// all fields are empty the client falls back to plaintext (dev non-Docker);
-// any field set requires all three so a half-configured TLS never silently
-// downgrades. ServerName must match a SAN on the NestJS cert (the dns:///
-// authority, e.g. "backend-core").
 type CoreTLSConfig struct {
 	CertFile   string
 	KeyFile    string
 	CAFile     string
 	ServerName string
+	WSSTLS     *tls.Config
+}
+
+// CoreClientOptions configures outbound WSS tunnel or direct TCP gRPC connectivity to Core.
+type CoreClientOptions struct {
+	TunnelURL string
+	NodeToken string
+	DirectURL string
+	TLS       CoreTLSConfig
 }
 
 type CoreClient struct {
-	conn   *grpc.ClientConn
-	client pb.CoreServiceClient
-	logger *slog.Logger
+	conn     *grpc.ClientConn
+	client   pb.CoreServiceClient
+	wsDialer *tunnel.Dialer
+	logger   *slog.Logger
 }
 
+// NewCoreClient dials Core via direct TCP/mTLS (legacy signature preserved for callers/tests).
 func NewCoreClient(nestjsURL string, tlsCfg CoreTLSConfig, logger *slog.Logger) (*CoreClient, error) {
-	// mTLS when cert paths are provided; plaintext otherwise (dev non-Docker).
-	// The transport credentials are independent of the round_robin LB policy
-	// below — both compose without interference.
-	transportCreds := insecure.NewCredentials()
-	if tlsCfg.CertFile != "" || tlsCfg.KeyFile != "" || tlsCfg.CAFile != "" {
-		creds, err := ClientTLSCreds(tlsCfg.CertFile, tlsCfg.KeyFile, tlsCfg.CAFile, tlsCfg.ServerName)
-		if err != nil {
-			return nil, fmt.Errorf("build NestJS gRPC mTLS credentials: %w", err)
-		}
-		transportCreds = creds
-		logger.Info("NestJS gRPC client mTLS enabled", "serverName", tlsCfg.ServerName)
-	} else {
-		logger.Warn("NestJS gRPC client running PLAINTEXT (no GRPC_TLS_* set)")
+	return NewCoreClientWithOptions(CoreClientOptions{
+		DirectURL: nestjsURL,
+		TLS:       tlsCfg,
+	}, logger)
+}
+
+// NewCoreClientWithOptions builds a CoreClient using the outbound ws:// or wss:// tunnel
+// when opts.TunnelURL is set, or direct TCP gRPC when TunnelURL is empty.
+func NewCoreClientWithOptions(opts CoreClientOptions, logger *slog.Logger) (*CoreClient, error) {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	conn, err := grpc.NewClient(nestjsURL,
-		grpc.WithTransportCredentials(transportCreds),
-		// Client-side load balancing across multiple NestJS core instances.
-		// Requires a dns:/// target (e.g. dns:///backend-core:50051) so the
-		// resolver returns every A-record; round_robin then spreads RPCs over
-		// all READY SubConns instead of pinning one backend via pick_first.
-		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`),
+	commonOpts := []grpc.DialOption{
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
 			Time:                30 * time.Second,
 			Timeout:             10 * time.Second,
 			PermitWithoutStream: true,
 		}),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(10*1024*1024),
-			grpc.MaxCallSendMsgSize(10*1024*1024),
+			grpc.MaxCallRecvMsgSize(16*1024*1024),
+			grpc.MaxCallSendMsgSize(16*1024*1024),
 		),
-	)
+	}
+
+	if opts.TunnelURL != "" {
+		wsDialer, err := tunnel.NewDialer(opts.TunnelURL, tunnel.DialerOptions{
+			NodeToken: opts.NodeToken,
+			TLSConfig: opts.TLS.WSSTLS,
+			Logger:    logger,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("init WebSocket tunnel dialer: %w", err)
+		}
+
+		dialOpts := append([]grpc.DialOption{
+			grpc.WithContextDialer(wsDialer.DialContext),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithPerRPCCredentials(wsDialer.PerRPCCredentials()),
+		}, commonOpts...)
+
+		conn, err := grpc.NewClient("passthrough:///core-tunnel", dialOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("create gRPC client over WebSocket tunnel: %w", err)
+		}
+		logger.Info("gRPC CoreClient configured via outbound WebSocket tunnel", "tunnelUrl", opts.TunnelURL)
+		return &CoreClient{
+			conn:     conn,
+			client:   pb.NewCoreServiceClient(conn),
+			wsDialer: wsDialer,
+			logger:   logger,
+		}, nil
+	}
+
+	transportCreds := insecure.NewCredentials()
+	if opts.TLS.CertFile != "" || opts.TLS.KeyFile != "" || opts.TLS.CAFile != "" {
+		creds, err := ClientTLSCreds(opts.TLS.CertFile, opts.TLS.KeyFile, opts.TLS.CAFile, opts.TLS.ServerName)
+		if err != nil {
+			return nil, fmt.Errorf("build NestJS gRPC mTLS credentials: %w", err)
+		}
+		transportCreds = creds
+		logger.Info("NestJS gRPC client mTLS enabled", "serverName", opts.TLS.ServerName)
+	} else {
+		logger.Info("NestJS gRPC client running direct TCP plaintext", "url", opts.DirectURL)
+	}
+
+	dialOpts := append([]grpc.DialOption{
+		grpc.WithTransportCredentials(transportCreds),
+		grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"round_robin":{}}]}`),
+	}, commonOpts...)
+
+	conn, err := grpc.NewClient(opts.DirectURL, dialOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to NestJS gRPC: %w", err)
 	}
 
-	client := pb.NewCoreServiceClient(conn)
-	return &CoreClient{conn: conn, client: client, logger: logger}, nil
+	return &CoreClient{
+		conn:   conn,
+		client: pb.NewCoreServiceClient(conn),
+		logger: logger,
+	}, nil
 }
 
 func (c *CoreClient) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
 	return c.conn.Close()
+}
+
+func (c *CoreClient) SetNodeToken(token string) {
+	if c != nil && c.wsDialer != nil {
+		c.wsDialer.SetNodeToken(token)
+	}
+}
+
+func (c *CoreClient) ConnectNode(ctx context.Context) (pb.CoreService_ConnectNodeClient, error) {
+	return c.client.ConnectNode(ctx)
+}
+
+func (c *CoreClient) AcquireUploadBotLease(ctx context.Context, nodeID string, timeoutMs int32, excludeBotIDs []int64) (*pb.AcquireBotLeaseResponse, error) {
+	rpcTimeout := time.Duration(timeoutMs)*time.Millisecond + 5*time.Second
+	if rpcTimeout < 10*time.Second {
+		rpcTimeout = 10 * time.Second
+	}
+	callCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+	defer cancel()
+	return c.client.AcquireUploadBotLease(callCtx, &pb.AcquireBotLeaseRequest{
+		NodeId:        nodeID,
+		TimeoutMs:     timeoutMs,
+		ExcludeBotIds: excludeBotIDs,
+	})
+}
+
+func (c *CoreClient) PrepareS3UploadPart(ctx context.Context, req *pb.PrepareS3UploadPartRequest) (*pb.PrepareS3UploadPartResponse, error) {
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return c.client.PrepareS3UploadPart(callCtx, req)
+}
+
+func (c *CoreClient) ReportS3PartComplete(ctx context.Context, req *pb.ReportS3PartCompleteRequest) error {
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, err := c.client.ReportS3PartComplete(callCtx, req)
+	return err
+}
+
+func (c *CoreClient) ForwardS3ControlOp(ctx context.Context, req *pb.S3ControlRequest) (*pb.S3ControlResponse, error) {
+	callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return c.client.ForwardS3ControlOp(callCtx, req)
+}
+
+func (c *CoreClient) ReportBotUnauthorized(ctx context.Context, botID int64) error {
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, err := c.client.ReportBotUnauthorized(callCtx, &pb.ReportBotUnauthorizedRequest{BotId: botID})
+	return err
 }
 
 func (c *CoreClient) Ping(ctx context.Context) (*pb.Pong, error) {
@@ -91,11 +196,6 @@ func (c *CoreClient) ReportChunkResults(ctx context.Context, results []*pb.Chunk
 	return resp.Accepted, nil
 }
 
-// ReportChunkBuffered persists FileChunk rows (status="buffered",
-// telegramFileId=null) the instant Go accepts chunks to temp storage, before the
-// slow Telegram upload. This makes a still-draining chunked file fully visible to
-// the download path (each chunk served from temp disk) — the legacy NestJS
-// acceptChunk created these rows at receive time, and Go must do the same.
 func (c *CoreClient) ReportChunkBuffered(ctx context.Context, chunks []*pb.BufferedChunk) (int32, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -119,16 +219,12 @@ func (c *CoreClient) GetFileMetadata(ctx context.Context, fileID string) (*pb.Fi
 	return c.client.GetFileMetadata(ctx, &pb.GetFileMetadataRequest{FileId: fileID})
 }
 
-// GetS3Credential resolves an accessKeyId to its decrypted secret + owning
-// userId. NestJS returns Found=false (not a gRPC NotFound status) when the
-// access key is unknown — callers must inspect resp.Found, not status.Code.
 func (c *CoreClient) GetS3Credential(ctx context.Context, accessKeyID string) (*pb.GetS3CredentialResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return c.client.GetS3Credential(ctx, &pb.GetS3CredentialRequest{AccessKeyId: accessKeyID})
 }
 
-// ResolveS3Object resolves a (bucket, key) pair to a FileRecord for GET/HEAD.
 func (c *CoreClient) ResolveS3Object(ctx context.Context, userID, bucket, key string) (*pb.ResolveS3ObjectResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -139,15 +235,12 @@ func (c *CoreClient) ResolveS3Object(ctx context.Context, userID, bucket, key st
 	})
 }
 
-// PrepareS3Put creates an uploading FileRecord placeholder and provisions
-// encryption upfront so Go can ingest the body stream.
 func (c *CoreClient) PrepareS3Put(ctx context.Context, req *pb.PrepareS3PutRequest) (*pb.PrepareS3PutResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return c.client.PrepareS3Put(ctx, req)
 }
 
-// ReportS3PutComplete finalizes an S3 PUT after Go uploads to Telegram.
 func (c *CoreClient) ReportS3PutComplete(ctx context.Context, req *pb.ReportS3PutCompleteRequest) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -179,9 +272,6 @@ func (c *CoreClient) ReportBandwidthUsage(ctx context.Context, entries []*pb.Ban
 	return err
 }
 
-// GetBandwidthQuota fetches the current quota snapshot (user/guest daily +
-// per-file counters) so the Go data plane can seed its Redis quota hash on a
-// cache miss. Read-only on the NestJS side — no DB mutation.
 func (c *CoreClient) GetBandwidthQuota(ctx context.Context, userID, ip, fileID string) (*pb.GetBandwidthQuotaResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -192,9 +282,6 @@ func (c *CoreClient) GetBandwidthQuota(ctx context.Context, userID, ip, fileID s
 	})
 }
 
-// GetSystemSettings fetches the admin-dashboard SystemSetting table so the Go
-// data plane can honor runtime config changes (TTLs, concurrency, multi-thread,
-// buffer size) without a redeploy. Empty keys → all settings. Read-only.
 func (c *CoreClient) GetSystemSettings(ctx context.Context, keys []string) (map[string]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -240,9 +327,6 @@ func (c *CoreClient) ReportZipFailed(ctx context.Context, jobID string, reason s
 	return err
 }
 
-// GetZipJob fetches serve-side info for a ZIP job (status, expiry, parts).
-// Go owns part streaming but has no DB, so it calls this to validate a part
-// download and build the attachment filename. Read-only on the NestJS side.
 func (c *CoreClient) GetZipJob(ctx context.Context, jobID string) (*pb.GetZipJobResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -289,6 +373,9 @@ func (c *CoreClient) VerifyFolderShare(ctx context.Context, shareToken string, f
 }
 
 func (c *CoreClient) IsConnected() bool {
-	state := c.conn.GetState()
-	return state.String() == "READY" || state.String() == "IDLE"
+	if c == nil || c.conn == nil {
+		return false
+	}
+	state := c.conn.GetState().String()
+	return state == "READY" || state == "IDLE"
 }

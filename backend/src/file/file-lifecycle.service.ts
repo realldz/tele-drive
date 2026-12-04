@@ -1,19 +1,24 @@
 import {
+  ConflictException,
+  Inject,
   Injectable,
   Logger,
   NotFoundException,
-  ConflictException,
-  Inject,
+  Optional,
 } from '@nestjs/common';
-import Redis from 'ioredis';
 import { Prisma } from '@prisma/client';
-
-import { PrismaService } from '../prisma/prisma.service';
-import { TelegramService } from '../telegram/telegram.service';
-import { REDIS_CLIENT } from '../redis';
-import { TEMP_STORAGE } from '../common/temp-storage';
-import type { TempStorage } from '../common/temp-storage';
+import type Redis from 'ioredis';
 import { CdnPurgeService } from '../common/cdn-purge.service';
+import type { TempStorage } from '../common/temp-storage';
+import { TEMP_STORAGE } from '../common/temp-storage';
+import { PrismaService } from '../prisma/prisma.service';
+import { REDIS_CLIENT } from '../redis';
+import { TelegramService } from '../telegram/telegram.service';
+import {
+  TransferNodeRegistryService,
+  TransferNodeSchedulerService,
+  type ProtoTelegramMessageRef,
+} from '../transfer-node';
 
 const DELETE_BATCH_SIZE = 200;
 
@@ -24,10 +29,14 @@ export class FileLifecycleService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly telegram: TelegramService,
-    @Inject(TEMP_STORAGE) private readonly tempStorage: TempStorage,
-    @Inject(REDIS_CLIENT) private readonly redis: Redis,
-    private readonly cdnPurge: CdnPurgeService,
+    @Optional() private readonly _telegram?: TelegramService,
+    @Optional()
+    @Inject(TEMP_STORAGE)
+    private readonly tempStorage?: TempStorage,
+    @Optional() @Inject(REDIS_CLIENT) private readonly _redis?: Redis,
+    @Optional() private readonly cdnPurge?: CdnPurgeService,
+    @Optional() private readonly nodeRegistry?: TransferNodeRegistryService,
+    @Optional() private readonly nodeScheduler?: TransferNodeSchedulerService,
   ) {}
 
   private async acquireDeletionLock(userId: string): Promise<() => void> {
@@ -46,129 +55,155 @@ export class FileLifecycleService {
     return releaseLock;
   }
 
+  private broadcastFileCacheInvalidation(fileIds: string[]): void {
+    if (!this.nodeRegistry || fileIds.length === 0) return;
+    for (const nodeId of this.nodeRegistry.getConnectedNodeIds()) {
+      this.nodeRegistry.pushCommand(nodeId, {
+        invalidateCache: { fileIds },
+      });
+    }
+  }
+
   async purgeFilesFromTelegram(
     files: Array<{
+      id?: string;
       telegramMessageId: number | null;
-      chunks: Array<{
+      chunks?: Array<{
         telegramMessageId: number | null;
         botId?: bigint | null;
       }>;
       botId?: bigint | null;
     }>,
   ): Promise<void> {
-    const messages: Array<{ messageId: number; botId?: bigint | null }> = [];
+    const messages: ProtoTelegramMessageRef[] = [];
+    const fileIds: string[] = [];
 
     for (const file of files) {
+      if (file.id) fileIds.push(file.id);
       if (file.telegramMessageId) {
-        messages.push({ messageId: file.telegramMessageId, botId: file.botId });
+        messages.push({
+          messageId: file.telegramMessageId,
+          botId: file.botId ? file.botId.toString() : '0',
+        });
       }
-      for (const chunk of file.chunks) {
+      for (const chunk of file.chunks ?? []) {
         if (chunk.telegramMessageId) {
           messages.push({
             messageId: chunk.telegramMessageId,
-            botId: chunk.botId,
+            botId: chunk.botId ? chunk.botId.toString() : '0',
           });
         }
       }
     }
 
-    if (messages.length === 0) return;
+    this.broadcastFileCacheInvalidation(fileIds);
+    if (messages.length === 0 || !this.nodeRegistry) return;
 
-    try {
-      const transferUrl =
-        process.env.TRANSFER_API_URL || 'http://backend-transfer:3001';
-      const payload = messages.map((m) => ({
-        telegramMessageId: m.messageId,
-        botId: m.botId ? Number(m.botId) : 0,
-      }));
+    const scheduled = await this.nodeScheduler?.pickLeastLoadedNode();
+    const targetNodeId =
+      scheduled?.nodeId ?? this.nodeRegistry.getConnectedNodeIds()[0];
 
-      const res = await fetch(`${transferUrl}/internal/files/purge`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-      });
-
-      if (!res.ok) {
-        this.logger.warn(`Failed to delegate purge: ${res.statusText}`);
-      } else {
-        this.logger.log(
-          `Delegated purge of ${messages.length} messages to Go Transfer`,
-        );
-      }
-    } catch (err) {
+    if (!targetNodeId) {
       this.logger.warn(
-        `Failed to connect to Go Transfer for purging: ${err instanceof Error ? err.message : String(err)}`,
+        `Skipped immediate Telegram purge of ${messages.length} message(s): no Transfer Node currently online`,
+      );
+      return;
+    }
+
+    const sent = this.nodeRegistry.pushCommand(targetNodeId, {
+      purgeTelegramMessages: { messages },
+    });
+    if (sent) {
+      this.logger.log(
+        `Dispatched PurgeTelegramMessagesCmd (${messages.length} msg) to node ${targetNodeId}`,
       );
     }
   }
 
   async purgeTempFiles(
     files: Array<{
+      bufferNodeId?: string | null;
       tempStorageKey: string | null;
-      chunks: Array<{ tempStorageKey: string | null }>;
+      chunks?: Array<{
+        bufferNodeId?: string | null;
+        tempStorageKey: string | null;
+      }>;
     }>,
   ): Promise<void> {
-    for (const file of files) {
-      if (file.tempStorageKey) {
-        await this.tempStorage.delete(file.tempStorageKey).catch(() => {});
+    const keysByNode = new Map<string, string[]>();
+    const unpinnedKeys: string[] = [];
+
+    const recordKey = (key: string | null, nodeId?: string | null) => {
+      if (!key) return;
+      if (nodeId) {
+        const arr = keysByNode.get(nodeId) ?? [];
+        arr.push(key);
+        keysByNode.set(nodeId, arr);
+      } else {
+        unpinnedKeys.push(key);
       }
-      for (const chunk of file.chunks) {
-        if (chunk.tempStorageKey) {
-          await this.tempStorage.delete(chunk.tempStorageKey).catch(() => {});
+    };
+
+    for (const file of files) {
+      recordKey(file.tempStorageKey, file.bufferNodeId);
+      for (const chunk of file.chunks ?? []) {
+        recordKey(
+          chunk.tempStorageKey,
+          chunk.bufferNodeId ?? file.bufferNodeId,
+        );
+      }
+    }
+
+    if (this.nodeRegistry) {
+      for (const [nodeId, keys] of keysByNode.entries()) {
+        if (keys.length === 0) continue;
+        const sent = this.nodeRegistry.pushCommand(nodeId, {
+          deleteTempKeys: { keys },
+        });
+        if (!sent) {
+          this.logger.debug(
+            `Node ${nodeId} offline when deleting ${keys.length} temp key(s); orphan reconciliation will clean on reconnect`,
+          );
+        }
+      }
+
+      if (unpinnedKeys.length > 0) {
+        for (const nodeId of this.nodeRegistry.getConnectedNodeIds()) {
+          this.nodeRegistry.pushCommand(nodeId, {
+            deleteTempKeys: { keys: unpinnedKeys },
+          });
         }
       }
     }
+
+    if (this.tempStorage) {
+      for (const key of unpinnedKeys) {
+        await this.tempStorage.delete(key).catch(() => {});
+      }
+    }
   }
 
-  async publishDeleteEvent(fileRecord: any) {
-    if (process.env.ENABLE_EVENT_DRIVEN_DELETE !== 'true') {
-      return this.legacyHttpPurge(fileRecord);
-    }
-
-    const telegramFileIds: string[] = [];
-    if (fileRecord.telegramMessageId) {
-      telegramFileIds.push(fileRecord.telegramMessageId.toString());
-    }
-
-    if (fileRecord.isChunked && fileRecord.chunks) {
-      fileRecord.chunks.forEach(
-        (chunk: { telegramMessageId: number | null }) => {
-          if (chunk.telegramMessageId) {
-            telegramFileIds.push(chunk.telegramMessageId.toString());
-          }
-        },
-      );
-    }
-
-    const eventPayload = {
-      fileId: fileRecord.id,
-      telegramMessageIds: telegramFileIds,
-      botId: Number(fileRecord.botId),
-    };
-
-    // XADD (not PUBLISH): consumed by a Go consumer group so exactly one
-    // transfer instance handles each event. MAXLEN ~ caps stream growth since
-    // streams persist (unlike pub/sub). See plan #1 (file:events migration).
-    await this.redis.xadd(
-      'file:events',
-      'MAXLEN',
-      '~',
-      10000,
-      '*',
-      'payload',
-      JSON.stringify({
-        type: 'DELETE_FILE',
-        payload: eventPayload,
-      }),
-    );
-
-    this.logger.debug(`Published DELETE_FILE event for file ${fileRecord.id}`);
-  }
-
-  private async legacyHttpPurge(fileRecord: any) {
+  async publishDeleteEvent(fileRecord: {
+    id: string;
+    telegramMessageId: number | null;
+    botId?: bigint | null;
+    chunks?: Array<{
+      telegramMessageId: number | null;
+      botId?: bigint | null;
+    }>;
+  }): Promise<void> {
     await this.purgeFilesFromTelegram([fileRecord]);
+    if (
+      this.nodeRegistry &&
+      this.nodeRegistry.getConnectedNodeIds().length > 0
+    ) {
+      await this.prisma.fileRecord
+        .updateMany({
+          where: { id: fileRecord.id },
+          data: { telegram_deleted: true, telegram_delete_failed: false },
+        })
+        .catch(() => {});
+    }
   }
 
   async delete(id: string, userId?: string) {
@@ -199,15 +234,10 @@ export class FileLifecycleService {
     });
 
     this.logger.log(
-      `File deleted: "${fileRecord.filename}" (fileId: ${id}, chunks: ${fileRecord.chunks.length}, freed: ${fileRecord.size} bytes)`,
+      `File deleted: "${fileRecord.filename}" (fileId=${id}, chunks=${fileRecord.chunks.length}, freed=${fileRecord.size} bytes)`,
     );
   }
-  /**
-   * Tier-2: computes the /public/<userId>/<bucket>/<path> URL path for CDN purge
-   * when the deleted file lived under a root folder with s3PublicAccess=true.
-   * Returns null otherwise. Encodes each path segment (folder names become
-   * bucket/object keys on the S3 surface), capped at a sane ancestor depth.
-   */
+
   private async buildPublicS3Path(fileRecord: {
     userId: string;
     folderId: string | null;
@@ -243,6 +273,7 @@ export class FileLifecycleService {
     ].join('/');
     return '/public/' + fileRecord.userId + '/' + encoded;
   }
+
   async permanentDelete(id: string, userId: string) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
@@ -274,16 +305,17 @@ export class FileLifecycleService {
         }
       });
 
-      // Best-effort CDN eviction for shared + public-S3 routes (no-op when disabled).
-      await this.cdnPurge.purgeDeletedFiles([
-        {
-          ...fileRecord,
-          publicS3Path: await this.buildPublicS3Path(fileRecord),
-        },
-      ]);
+      if (this.cdnPurge) {
+        await this.cdnPurge.purgeDeletedFiles([
+          {
+            ...fileRecord,
+            publicS3Path: await this.buildPublicS3Path(fileRecord),
+          },
+        ]);
+      }
 
       this.logger.log(
-        `File permanently deleted: "${fileRecord.filename}" (fileId: ${id}, freed: ${fileRecord.size} bytes)`,
+        `File permanently deleted: "${fileRecord.filename}" (fileId=${id}, freed=${fileRecord.size} bytes)`,
       );
     } finally {
       releaseLock();
@@ -325,7 +357,6 @@ export class FileLifecycleService {
     });
     if (!files.length) return 0n;
 
-    // Legacy transport accepts an entire batch. Event transport remains bounded.
     if (process.env.ENABLE_EVENT_DRIVEN_DELETE === 'true') {
       for (const file of files) await this.publishDeleteEvent(file);
     } else {
@@ -334,7 +365,6 @@ export class FileLifecycleService {
     await this.purgeTempFiles(files);
 
     const freedSize = await this.prisma.$transaction(async (tx) => {
-      // Count only rows actually removed, including when another worker races us.
       const deleted = await tx.$queryRaw<
         Array<{ size: bigint; status: string }>
       >(Prisma.sql`
@@ -355,8 +385,7 @@ export class FileLifecycleService {
       return freed;
     });
 
-    if (this.cdnPurge.purgeProviders() !== 'none') {
-      // Files in the same folder share the public prefix; resolve it once per batch.
+    if (this.cdnPurge && this.cdnPurge.purgeProviders() !== 'none') {
       const prefixes = new Map<string, Promise<string | null>>();
       const targets = await Promise.all(
         files.map(async (file) => {
@@ -378,6 +407,7 @@ export class FileLifecycleService {
       );
       await this.cdnPurge.purgeDeletedFiles(targets);
     }
+
     this.logger.log(
       `Deletion batch committed: userId=${userId}, files=${files.length}, freed=${freedSize}`,
     );
@@ -419,24 +449,16 @@ export class FileLifecycleService {
         }
       }
 
-      for (const file of files) {
-        await this.publishDeleteEvent(file);
-      }
+      await this.purgeFilesFromTelegram(files);
       await this.purgeTempFiles(files);
 
       await this.prisma.$transaction(async (tx) => {
         if (fileIds.length > 0) {
-          await tx.fileRecord.deleteMany({
-            where: { id: { in: fileIds } },
-          });
+          await tx.fileRecord.deleteMany({ where: { id: { in: fileIds } } });
         }
-
         if (folderIds.length > 0) {
-          await tx.folder.deleteMany({
-            where: { id: { in: folderIds } },
-          });
+          await tx.folder.deleteMany({ where: { id: { in: folderIds } } });
         }
-
         if (freedSize > 0n) {
           await tx.user.update({
             where: { id: userId },
@@ -445,19 +467,19 @@ export class FileLifecycleService {
         }
       });
 
-      // Best-effort CDN eviction for shared + public-S3 routes (no-op when disabled).
-      const purgeTargets = await Promise.all(
-        files.map(async (f) => ({
-          ...f,
-          publicS3Path: await this.buildPublicS3Path(f),
-        })),
-      );
-      await this.cdnPurge.purgeDeletedFiles(purgeTargets);
+      if (this.cdnPurge) {
+        const purgeTargets = await Promise.all(
+          files.map(async (f) => ({
+            ...f,
+            publicS3Path: await this.buildPublicS3Path(f),
+          })),
+        );
+        await this.cdnPurge.purgeDeletedFiles(purgeTargets);
+      }
 
       this.logger.log(
-        `Emptied trash for userId ${userId}: ${files.length} files, ${folders.length} folders, freed: ${freedSize} bytes`,
+        `Emptied trash for userId=${userId}: ${files.length} files, ${folders.length} folders, freed=${freedSize} bytes`,
       );
-
       return {
         success: true,
         count: files.length + folders.length,

@@ -24,6 +24,10 @@ export class ReadLogQueryDto {
   file!: string;
 
   @IsOptional()
+  @IsString()
+  nodeId?: string;
+
+  @IsOptional()
   @Transform(({ value }) => Number(value))
   @IsInt()
   @Min(1)
@@ -40,6 +44,7 @@ export class ReadLogQueryDto {
 
   @IsOptional()
   @Transform(({ value }) => value === 'true' || value === true)
+  @IsBoolean()
   newestFirst?: boolean;
 
   @IsOptional()

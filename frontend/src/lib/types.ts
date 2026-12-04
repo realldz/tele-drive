@@ -87,6 +87,8 @@ export interface AdminUserBasic {
   role: UserRole;
   usedSpace: string;
   quota: string;
+  dailyBandwidthUsed?: string;
+  dailyBandwidthLimit?: string | null;
 }
 
 export interface AdminDashboardSummary {
@@ -125,6 +127,71 @@ export interface ReadAdminLogsResponse {
   file: string;
   compressed: boolean;
   entries: AdminLogEntry[];
+}
+
+export type TransferNodeDesiredState = 'ACTIVE' | 'PAUSED' | 'DRAINING';
+export type TransferNodeRuntimeState = 'ONLINE' | 'DRAINING' | 'DRAINED' | 'PAUSED' | 'OFFLINE';
+
+export interface TransferNodeAlert {
+  timestamp: string;
+  level: string;
+  message: string;
+  context?: string;
+}
+
+export interface TransferNodeLiveStats {
+  uptimeSeconds: number;
+  activeUploads: number;
+  activeDownloads: number;
+  workerPool: {
+    size: number;
+    activeJobs: number;
+    pendingQueue: number;
+    delayedQueue: number;
+  };
+  telegram: {
+    botCount: number;
+    healthy: boolean;
+  };
+  storage: {
+    bufferUsedBytes: number;
+    bufferCapacityBytes: number;
+  };
+}
+
+export interface TransferNodeItem {
+  id: string;
+  name: string;
+  tokenPrefix: string;
+  publicUrl: string | null;
+  region: string | null;
+  weight: number;
+  isBootstrap: boolean;
+  desiredState: TransferNodeDesiredState;
+  runtimeState: TransferNodeRuntimeState;
+  workerPoolSize: number | null;
+  maxBufferDiskMb: number | null;
+  logLevel: string | null;
+  lastSeenAt: string | null;
+  disconnectedAt: string | null;
+  hostname: string | null;
+  reportedVersion: string | null;
+  bufferedFilesCount: number;
+  assignedZipCount: number;
+  recentAlerts: TransferNodeAlert[];
+  liveStats: TransferNodeLiveStats | null;
+  createdAt: string;
+}
+
+export interface TelegramBotItem {
+  id: string;
+  botId: string;
+  username: string;
+  isMain: boolean;
+  isUploadEnabled: boolean;
+  rateLimitPerMin: number;
+  status: 'ACTIVE' | 'UNAUTHORIZED';
+  createdAt: string;
 }
 
 /** Shared file info from /files/share/:token */

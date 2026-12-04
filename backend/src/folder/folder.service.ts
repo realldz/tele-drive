@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  Optional,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { TransferReadService } from '../file/transfer-read.service';
@@ -21,11 +22,19 @@ import {
 } from './shared-items-where';
 import type { ConflictAction } from '../common/name-conflict.service';
 import { buildTransferUrl } from '../common/transfer-url.util';
+import {
+  signTransferToken,
+  TransferNodeSchedulerService,
+} from '../transfer-node';
 import * as crypto from 'crypto';
 import {
   collectFolderFileIds,
   softDeleteFolderTree,
 } from './folder-deletion-queries';
+import {
+  resolveSharedFolderNodeRedirect,
+  validateSharedFolderFile,
+} from './folder-shared-transfer.helper';
 
 // Public share responses must never serialize Prisma's full storage records.
 const publicFolderSelect = { id: true, name: true, createdAt: true } as const;
@@ -79,6 +88,7 @@ export class FolderService {
     private readonly fileLifecycleService: FileLifecycleService,
     private readonly cryptoService: CryptoService,
     private readonly nameConflictService: NameConflictService,
+    @Optional() private readonly nodeScheduler?: TransferNodeSchedulerService,
   ) {}
 
   /**
@@ -845,9 +855,7 @@ export class FolderService {
       },
     });
 
-    this.logger.log(
-      `Folder shared: "${folder.name}" (folderId: ${id})`,
-    );
+    this.logger.log(`Folder shared: "${folder.name}" (folderId: ${id})`);
     return updated;
   }
 
@@ -1382,44 +1390,56 @@ export class FolderService {
     shareToken: string,
     fileId: string,
   ): Promise<{ url: string; expiresAt: string }> {
-    const rootSharedFolder = await this.prisma.folder.findUnique({
-      where: { shareToken },
+    const fileRecord = await validateSharedFolderFile({
+      prisma: this.prisma,
+      shareToken,
+      fileId,
+      isDescendantOf: (fId, ancId) => this.isDescendantOf(fId, ancId),
     });
-    if (!rootSharedFolder || rootSharedFolder.deletedAt)
-      throw new NotFoundException('Shared folder not found');
 
-    const fileRecord = await this.prisma.fileRecord.findFirst({
-      where: { id: fileId, deletedAt: null },
-      select: { id: true, folderId: true, status: true },
+    const selectedNode = await this.nodeScheduler?.resolveNodeForDownload({
+      status: fileRecord.status,
+      bufferNodeId: fileRecord.bufferNodeId,
     });
-    if (!fileRecord) throw new NotFoundException('File not found');
-    if (fileRecord.status !== 'complete')
-      throw new BadRequestException('File upload not completed yet');
-    if (!fileRecord.folderId)
-      throw new BadRequestException('File is not part of this shared link');
-
-    const isChild = await this.isDescendantOf(
-      fileRecord.folderId,
-      rootSharedFolder.id,
-    );
-    if (!isChild)
-      throw new BadRequestException('File is not part of this shared link');
 
     const ttl = await this.transferReadService.getDownloadTtl();
     const exp = await this.transferReadService.getSignedTokenExpiry(ttl);
-    const token = this.cryptoService.createSignedToken(
-      fileId,
-      'sf',
-      ttl,
-      undefined,
-      exp,
+    const jwtSecret = process.env.JWT_SECRET || 'default_jwt_secret';
+    const token = signTransferToken(
+      {
+        fid: fileId,
+        st: shareToken,
+        pur: 'download',
+        nid: selectedNode?.nodeId ?? '',
+        exp,
+      },
+      jwtSecret,
     );
     const expiresAt = new Date(exp * 1000).toISOString();
 
     this.logger.debug(
-      `Share folder download token generated: fileId=${fileId}, ttl=${ttl}s`,
+      `Share folder download token generated: fileId=${fileId}, nodeId=${selectedNode?.nodeId ?? 'default'}, ttl=${ttl}s`,
     );
-    return { url: buildTransferUrl(`/files/d/${token}`), expiresAt };
+    return {
+      url: buildTransferUrl(`/files/d/${token}`, selectedNode?.publicUrl),
+      expiresAt,
+    };
+  }
+
+  async resolveSharedFolderTransferRedirect(
+    shareToken: string,
+    fileId: string,
+    action: 'download' | 'stream',
+  ): Promise<string | null> {
+    return resolveSharedFolderNodeRedirect({
+      prisma: this.prisma,
+      nodeScheduler: this.nodeScheduler,
+      logger: this.logger,
+      shareToken,
+      fileId,
+      action,
+      isDescendantOf: (fId, ancId) => this.isDescendantOf(fId, ancId),
+    });
   }
 
   async isDescendantOf(folderId: string, ancestorId: string): Promise<boolean> {

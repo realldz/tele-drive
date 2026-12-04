@@ -4,10 +4,10 @@
 import { TOPOLOGIES } from './topology.mjs';
 
 const TOPOLOGY_LABELS = {
-  mono: 'single-host, 1 instance',
-  scale: 'single-host, N replicas',
-  core: 'multi-host, control plane (core)',
-  go: 'multi-host, data plane (go)',
+  mono: 'single-host, 1 local Transfer Node (auto-bootstrap)',
+  scale: 'single-host, N local Transfer Node replicas',
+  core: 'multi-VPS, pure Control Plane (NestJS + Postgres + Redis)',
+  go: 'multi-VPS, standalone Transfer Node (outbound WSS tunnel)',
   db: 'database only (Postgres on its own host)',
 };
 
@@ -34,8 +34,6 @@ export async function promptScale(rl) {
 export async function promptFields(rl, fields, currentValues) {
   const values = { ...currentValues };
   for (const f of fields) {
-    // External-DB core host: DATABASE_URL is derived from DB_HOST + POSTGRES_*
-    // before the write, so prompting for it would invite a value we overwrite.
     if (f.key === 'DATABASE_URL' && (values.DB_HOST ?? '') !== '') continue;
     const current = currentValues[f.key];
     const shown = current !== undefined && current !== '' ? (f.secret ? '******' : current) : '(none)';

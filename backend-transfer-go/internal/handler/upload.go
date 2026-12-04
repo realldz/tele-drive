@@ -11,102 +11,54 @@ import (
 )
 
 func (h *FileHandler) Upload(c echo.Context) error {
-	userID := c.Get("userId").(string)
-	fileID := c.Param("fileId")
-
-	// Fetch metadata via gRPC to validate the file record exists and is not complete
-	meta, err := h.grpcClient.GetFileMetadata(c.Request().Context(), fileID)
-	if err != nil {
-		return c.JSON(http.StatusNotFound, map[string]string{"message": "File metadata not found"})
-	}
-
-	if meta.UserId != userID {
-		return c.JSON(http.StatusForbidden, map[string]string{"message": "Access denied"})
-	}
-
-	if meta.Status == "complete" {
-		return c.JSON(http.StatusBadRequest, map[string]string{"message": "File upload already completed"})
-	}
-
-	// Large files / unknown size: stream straight to Telegram (no RAM/disk buffer).
-	contentLength := c.Request().ContentLength
-	if contentLength <= 0 || contentLength > h.bufferFileSizeThreshold(c.Request().Context()) {
-		return h.streamToTelegram(c, fileID, -1, contentLength, meta)
-	}
-
-	// Read raw binary body (no multipart)
-	body, err := io.ReadAll(c.Request().Body)
-	if err != nil {
-		return c.JSON(http.StatusBadRequest, map[string]string{"message": "Failed to read request body"})
-	}
-	defer c.Request().Body.Close()
-	size := int64(len(body))
-
-	// Capacity check (tempStorage applies an 80% threshold to the configured max)
-	if !h.tempStorage.HasCapacity(h.bufferDiskMb(c.Request().Context())) {
-		return c.JSON(http.StatusServiceUnavailable, map[string]string{"message": "Upload buffer disk space limit reached"})
-	}
-
-	storageKey := fmt.Sprintf("buf/%s.tmp", fileID)
-	if _, err := h.tempStorage.Write(storageKey, bytes.NewReader(body)); err != nil {
+	if rejected, err := h.rejectIfNotAcceptingWork(c); rejected {
 		return err
 	}
+	h.beginUpload()
+	defer h.endUpload()
 
-	// Enqueue to internal worker pool instead of Gorm DB + BullMQ
-	if err := h.workerPool.AddJob(queue.ChunkJob{
-		ID:             generateUUID(),
-		FileID:         fileID,
-		ChunkIndex:     0,
-		Size:           int(size),
-		TempStorageKey: storageKey,
-		UserID:         userID,
-		Attempt:        0,
-	}); err != nil {
-		return c.JSON(http.StatusServiceUnavailable, map[string]string{
-			"error":   "upload_buffer_full",
-			"message": "Upload buffer is temporarily full, please retry",
-		})
-	}
-
-	return c.JSON(http.StatusOK, map[string]interface{}{
-		"status": "buffered",
-	})
+	userID := c.Get("userId").(string)
+	fileID := c.Param("fileId")
+	return h.handleSingleUpload(c, userID, fileID)
 }
 
 func (h *FileHandler) UploadWithToken(c echo.Context) error {
-	token := c.QueryParam("token")
-	if token == "" {
+	if rejected, err := h.rejectIfNotAcceptingWork(c); rejected {
+		return err
+	}
+	h.beginUpload()
+	defer h.endUpload()
+
+	rawToken := c.QueryParam("token")
+	if rawToken == "" {
 		return c.JSON(http.StatusUnauthorized, map[string]string{"message": "Missing token"})
 	}
 
 	fileID := c.Param("fileId")
-
-	userID, err := h.verifyUploadToken(c, token, fileID, nil)
+	userID, err := h.verifyUploadToken(c, rawToken, fileID, nil)
 	if err != nil {
 		return c.JSON(http.StatusForbidden, map[string]string{"message": err.Error()})
 	}
+	return h.handleSingleUpload(c, userID, fileID)
+}
 
-	// Fetch metadata via gRPC to validate the file record exists
+func (h *FileHandler) handleSingleUpload(c echo.Context, userID, fileID string) error {
 	meta, err := h.grpcClient.GetFileMetadata(c.Request().Context(), fileID)
 	if err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"message": "File metadata not found"})
 	}
-
 	if meta.UserId != userID {
 		return c.JSON(http.StatusForbidden, map[string]string{"message": "Access denied"})
 	}
-
 	if meta.Status == "complete" {
 		return c.JSON(http.StatusBadRequest, map[string]string{"message": "File upload already completed"})
 	}
 
-	// Large files / unknown size: stream straight to Telegram (no RAM/disk buffer).
 	contentLength := c.Request().ContentLength
 	if contentLength <= 0 || contentLength > h.bufferFileSizeThreshold(c.Request().Context()) {
 		return h.streamToTelegram(c, fileID, -1, contentLength, meta)
 	}
 
-	// Read raw binary body (no multipart)
 	body, err := io.ReadAll(c.Request().Body)
 	if err != nil {
 		return c.JSON(http.StatusBadRequest, map[string]string{"message": "Failed to read request body"})
@@ -114,7 +66,6 @@ func (h *FileHandler) UploadWithToken(c echo.Context) error {
 	defer c.Request().Body.Close()
 	size := int64(len(body))
 
-	// Capacity check
 	if !h.tempStorage.HasCapacity(h.bufferDiskMb(c.Request().Context())) {
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{"message": "Upload buffer disk space limit reached"})
 	}
@@ -124,7 +75,6 @@ func (h *FileHandler) UploadWithToken(c echo.Context) error {
 		return err
 	}
 
-	// Enqueue to internal worker pool
 	if err := h.workerPool.AddJob(queue.ChunkJob{
 		ID:             generateUUID(),
 		FileID:         fileID,
@@ -134,6 +84,7 @@ func (h *FileHandler) UploadWithToken(c echo.Context) error {
 		UserID:         userID,
 		Attempt:        0,
 	}); err != nil {
+		_ = h.tempStorage.Delete(storageKey)
 		return c.JSON(http.StatusServiceUnavailable, map[string]string{
 			"error":   "upload_buffer_full",
 			"message": "Upload buffer is temporarily full, please retry",
@@ -153,22 +104,19 @@ func (h *FileHandler) AbortUpload(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"message": "File metadata not found"})
 	}
-
 	if meta.UserId != userID {
 		return c.JSON(http.StatusForbidden, map[string]string{"message": "Access denied"})
 	}
 
-	// Clean up local temp storage buffer files
 	if meta.IsChunked {
 		for i := 0; i < int(meta.TotalChunks); i++ {
-			storageKey := fmt.Sprintf("chunk/%s/%d.tmp", fileID, i)
-			_ = h.tempStorage.Delete(storageKey)
+			_ = h.tempStorage.Delete(fmt.Sprintf("chunk/%s/%d.tmp", fileID, i))
 		}
 	} else {
-		storageKey := fmt.Sprintf("buf/%s.tmp", fileID)
-		_ = h.tempStorage.Delete(storageKey)
+		_ = h.tempStorage.Delete(fmt.Sprintf("buf/%s.tmp", fileID))
 	}
 
+	h.InvalidateCaches([]string{fileID}, nil)
 	return c.JSON(http.StatusOK, map[string]bool{"success": true})
 }
 
@@ -180,7 +128,6 @@ func (h *FileHandler) GetUploadStatus(c echo.Context) error {
 	if err != nil {
 		return c.JSON(http.StatusNotFound, map[string]string{"message": "File metadata not found"})
 	}
-
 	if meta.UserId != userID {
 		return c.JSON(http.StatusForbidden, map[string]string{"message": "Access denied"})
 	}
@@ -189,13 +136,12 @@ func (h *FileHandler) GetUploadStatus(c echo.Context) error {
 		ChunkIndex int  `json:"chunkIndex"`
 		Uploaded   bool `json:"uploaded"`
 	}
-	var results []chunkStatus
+	results := make([]chunkStatus, 0, len(meta.Chunks))
 	for _, chunk := range meta.Chunks {
 		results = append(results, chunkStatus{
 			ChunkIndex: int(chunk.ChunkIndex),
 			Uploaded:   chunk.TelegramFileId != "",
 		})
 	}
-
 	return c.JSON(http.StatusOK, results)
 }

@@ -1,20 +1,75 @@
 import { createS3RoutingMiddleware } from './common/middleware/s3-routing.middleware';
-import { ValidationPipe, VersioningType, type Type } from '@nestjs/common';
+import {
+  Logger,
+  ValidationPipe,
+  VersioningType,
+  type INestApplication,
+  type Type,
+} from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { MicroserviceOptions, Transport } from '@nestjs/microservices';
 import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import helmet from 'helmet';
-import type { Express } from 'express';
+import type { Express, NextFunction, Request, Response } from 'express';
 import * as bodyParser from 'body-parser';
 import cookieParser from 'cookie-parser';
+import type * as http from 'http';
+import { join } from 'path';
 import { requestIdMiddleware } from './common/middleware/request-id.middleware';
 import { rejectBrotliRequestEncoding } from './common/middleware/reject-brotli-request.middleware';
 import { GlobalExceptionFilter } from './common/filters/global-exception.filter';
+import { buildServerCredentials } from './grpc/grpc-tls';
+import { NodeTunnelService } from './transfer-node/node-tunnel.service';
 
 type BootstrapOptions = {
   appName: string;
   port?: number | string;
   enableS3RawBodyRouting?: boolean;
+  enableCoreGrpc?: boolean;
 };
+
+export async function attachCoreGrpcServer(
+  app: INestApplication,
+): Promise<void> {
+  const logger = new Logger('Bootstrap');
+  const grpcPort = process.env.GRPC_PORT || '50051';
+  const grpcCredentials = buildServerCredentials();
+
+  if (grpcCredentials) {
+    logger.log('gRPC server mTLS enabled (client cert required)');
+  } else {
+    logger.log(
+      'gRPC server bound in plaintext mode (external auth terminated via WSS node-tunnel)',
+    );
+  }
+
+  app.connectMicroservice<MicroserviceOptions>({
+    transport: Transport.GRPC,
+    options: {
+      package: ['core'],
+      protoPath: [join(__dirname, 'grpc/proto/core.proto')],
+      url: `0.0.0.0:${grpcPort}`,
+      ...(grpcCredentials ? { credentials: grpcCredentials } : {}),
+      keepalive: {
+        keepaliveTimeMs: 30000,
+        keepaliveTimeoutMs: 10000,
+        keepalivePermitWithoutCalls: 1,
+        http2MaxPingsWithoutData: 0,
+      },
+      loader: {
+        longs: String,
+        enums: String,
+        defaults: true,
+        oneofs: true,
+      },
+      maxReceiveMessageLength: 10 * 1024 * 1024,
+      maxSendMessageLength: 10 * 1024 * 1024,
+    },
+  });
+
+  await app.startAllMicroservices();
+  logger.log(`CoreService gRPC server listening on 0.0.0.0:${grpcPort}`);
+}
 
 export async function bootstrapNestApp(
   rootModule: Type<unknown>,
@@ -22,7 +77,9 @@ export async function bootstrapNestApp(
 ) {
   const isProduction = process.env.NODE_ENV === 'production';
 
-  (BigInt.prototype as any).toJSON = function () {
+  (BigInt.prototype as unknown as { toJSON: () => string }).toJSON = function (
+    this: bigint,
+  ) {
     return this.toString();
   };
 
@@ -31,30 +88,31 @@ export async function bootstrapNestApp(
     bufferLogs: true,
   });
 
-  const winstonLogger = app.get(WINSTON_MODULE_NEST_PROVIDER);
-  app.useLogger(winstonLogger);
+  const winstonLogger = app.get<{ log: (msg: string, ctx?: string) => void }>(
+    WINSTON_MODULE_NEST_PROVIDER,
+  );
+  app.useLogger(app.get(WINSTON_MODULE_NEST_PROVIDER));
 
   app.use(requestIdMiddleware);
   app.useGlobalFilters(new GlobalExceptionFilter());
 
-  const expressApp = app.getHttpAdapter().getInstance();
+  const expressApp = app.getHttpAdapter().getInstance() as Express;
   expressApp.set('trust proxy', 1);
 
   if (options.enableS3RawBodyRouting) {
     expressApp.use(createS3RoutingMiddleware(process.env.S3_DOMAIN || ''));
+    expressApp.use(rejectBrotliRequestEncoding);
 
-    // CVE-2026-111497: block Brotli-encoded request bodies before body-parser
-    // hands them to zlib.createBrotliDecompress(). Registered after the S3
-    // rewrites above so `/s3` paths are already normalised and stay exempt
-    // (S3 reads raw streams and uses Content-Encoding as object metadata).
-    (expressApp as Express).use(rejectBrotliRequestEncoding);
-
-    expressApp.use((req: any, res: any, next: any) => {
+    expressApp.use((req: Request, res: Response, next: NextFunction) => {
       if (req.path && (req.path.startsWith('/s3/') || req.path === '/s3')) {
-        return next();
+        next();
+        return;
       }
-      bodyParser.json({ limit: '10mb' })(req, res, (err: any) => {
-        if (err) return next(err);
+      bodyParser.json({ limit: '10mb' })(req, res, (err?: unknown) => {
+        if (err) {
+          next(err);
+          return;
+        }
         bodyParser.urlencoded({ extended: true, limit: '10mb' })(
           req,
           res,
@@ -63,7 +121,7 @@ export async function bootstrapNestApp(
       });
     });
   } else {
-    (expressApp as Express).use(rejectBrotliRequestEncoding);
+    expressApp.use(rejectBrotliRequestEncoding);
     expressApp.use(bodyParser.json({ limit: '10mb' }));
     expressApp.use(bodyParser.urlencoded({ extended: true, limit: '10mb' }));
   }
@@ -96,6 +154,19 @@ export async function bootstrapNestApp(
     credentials: true,
     exposedHeaders: ['X-Bandwidth-Reset', 'X-Request-ID'],
   });
+
+  if (options.enableCoreGrpc !== false) {
+    await attachCoreGrpcServer(app);
+  }
+
+  try {
+    const tunnelService = app.get(NodeTunnelService, { strict: false });
+    if (tunnelService) {
+      tunnelService.attachToServer(app.getHttpServer() as http.Server);
+    }
+  } catch {
+    // Module may omit TransferNodeModule in isolated test harnesses
+  }
 
   const port = options.port ?? process.env.PORT ?? 3001;
   await app.listen(port);

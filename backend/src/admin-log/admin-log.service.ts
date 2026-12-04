@@ -4,16 +4,20 @@ import {
   InternalServerErrorException,
   Logger,
   NotFoundException,
+  Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createGunzip } from 'zlib';
 import type { Readable } from 'stream';
+import { TransferNodeRegistryService } from '../transfer-node';
 import {
-  ADMIN_LOG_FILTER_FIELDS,
-  type AdminLogFilterField,
-  ReadLogQueryDto,
-} from './dto/read-log-query.dto';
+  matchesAdminLogFilters,
+  parseAdminLogFilters,
+  parseAdminLogLine,
+} from './admin-log-filter.util';
+import { ReadLogQueryDto } from './dto/read-log-query.dto';
 
 type LogKind = 'combined' | 'error' | 'unknown';
 
@@ -35,15 +39,18 @@ export interface AdminLogEntry {
   raw?: unknown;
 }
 
-type AdminLogFilter = {
-  field: AdminLogFilterField;
-  value: string;
-  negated: boolean;
-};
-
 @Injectable()
 export class AdminLogService {
   private readonly logger = new Logger(AdminLogService.name);
+
+  constructor(
+    @Optional() private readonly nodeRegistry?: TransferNodeRegistryService,
+  ) {}
+
+  private isRemoteNodeTarget(nodeId?: string): nodeId is string {
+    const cleaned = nodeId?.trim();
+    return Boolean(cleaned && cleaned !== 'core');
+  }
 
   private getLogDir(): string {
     return (
@@ -51,13 +58,20 @@ export class AdminLogService {
     );
   }
 
-  async listLogFiles(): Promise<AdminLogFile[]> {
+  async listLogFiles(nodeId?: string): Promise<AdminLogFile[]> {
+    if (this.isRemoteNodeTarget(nodeId)) {
+      return this.listRemoteNodeLogFiles(nodeId);
+    }
+
     const logDir = this.getLogDir();
 
     let names: string[];
     try {
       names = await fs.promises.readdir(logDir);
     } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        return [];
+      }
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error(`Failed to read log directory ${logDir}: ${message}`);
       throw new InternalServerErrorException('Failed to read log directory');
@@ -97,6 +111,10 @@ export class AdminLogService {
     compressed: boolean;
     entries: AdminLogEntry[];
   }> {
+    if (this.isRemoteNodeTarget(query.nodeId)) {
+      return this.readRemoteNodeLogFile(query.nodeId, query);
+    }
+
     const file = await this.resolveAllowedFile(query.file);
     const entries = file.compressed
       ? await this.readCompressedLog(file.absolutePath, query)
@@ -107,6 +125,95 @@ export class AdminLogService {
       compressed: file.compressed,
       entries,
     };
+  }
+
+  private async listRemoteNodeLogFiles(
+    nodeId: string,
+  ): Promise<AdminLogFile[]> {
+    if (!this.nodeRegistry || !this.nodeRegistry.isNodeOnline(nodeId)) {
+      throw new ServiceUnavailableException(
+        'Selected transfer node is offline; live log files cannot be queried',
+      );
+    }
+    try {
+      const resp = await this.nodeRegistry.sendCommand(nodeId, {
+        listLogFiles: {},
+      });
+      const parsed = resp.jsonPayload
+        ? (JSON.parse(resp.jsonPayload) as { files?: AdminLogFile[] })
+        : {};
+      return Array.isArray(parsed.files) ? parsed.files : [];
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.logger.warn(
+        `Remote ListLogFilesCmd failed on node ${nodeId}: ${msg}`,
+      );
+      throw new ServiceUnavailableException(
+        `Failed querying log files from transfer node: ${msg}`,
+      );
+    }
+  }
+
+  private async readRemoteNodeLogFile(
+    nodeId: string,
+    query: ReadLogQueryDto,
+  ): Promise<{
+    file: string;
+    compressed: boolean;
+    entries: AdminLogEntry[];
+  }> {
+    if (!query.file || query.file.includes('/') || query.file.includes('\\')) {
+      throw new BadRequestException('Invalid log filename');
+    }
+    const filters = parseAdminLogFilters(query.filters);
+    if (!this.nodeRegistry || !this.nodeRegistry.isNodeOnline(nodeId)) {
+      throw new ServiceUnavailableException(
+        'Selected transfer node is offline; live logs cannot be queried',
+      );
+    }
+
+    const filtersJson = JSON.stringify({
+      level: query.level ?? '',
+      search: query.search ?? '',
+      newestFirst: Boolean(query.newestFirst),
+      filters,
+    });
+
+    try {
+      const resp = await this.nodeRegistry.sendCommand(nodeId, {
+        readLogEntries: {
+          file: query.file,
+          limit: query.limit ?? 100,
+          filtersJson,
+        },
+      });
+      const parsed = resp.jsonPayload
+        ? (JSON.parse(resp.jsonPayload) as {
+            file?: string;
+            compressed?: boolean;
+            entries?: AdminLogEntry[];
+          })
+        : {};
+      return {
+        file: parsed.file ?? query.file,
+        compressed: Boolean(parsed.compressed ?? query.file.endsWith('.gz')),
+        entries: Array.isArray(parsed.entries) ? parsed.entries : [],
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes('not found')) {
+        throw new NotFoundException('Log file not found on transfer node');
+      }
+      if (msg.toLowerCase().includes('invalid')) {
+        throw new BadRequestException(msg);
+      }
+      this.logger.warn(
+        `Remote ReadLogEntriesCmd failed on node ${nodeId}: ${msg}`,
+      );
+      throw new ServiceUnavailableException(
+        `Failed reading logs from transfer node: ${msg}`,
+      );
+    }
   }
 
   private getLogKind(name: string): LogKind {
@@ -158,7 +265,7 @@ export class AdminLogService {
     query: ReadLogQueryDto,
   ): Promise<AdminLogEntry[]> {
     const limit = query.limit ?? 100;
-    const filters = this.parseFilters(query.filters);
+    const filters = parseAdminLogFilters(query.filters);
     const entries: AdminLogEntry[] = [];
     let remainder = '';
 
@@ -169,16 +276,16 @@ export class AdminLogService {
         remainder = lines.pop() ?? '';
 
         for (const line of lines) {
-          const entry = this.parseLogLine(line);
+          const entry = parseAdminLogLine(line);
           if (!entry) continue;
-          if (!this.matchesFilters(entry, query, filters)) continue;
+          if (!matchesAdminLogFilters(entry, query, filters)) continue;
           this.pushRingBuffer(entries, entry, limit);
         }
       }
 
       if (remainder.trim()) {
-        const entry = this.parseLogLine(remainder);
-        if (entry && this.matchesFilters(entry, query, filters)) {
+        const entry = parseAdminLogLine(remainder);
+        if (entry && matchesAdminLogFilters(entry, query, filters)) {
           this.pushRingBuffer(entries, entry, limit);
         }
       }
@@ -193,158 +300,6 @@ export class AdminLogService {
       this.logger.error(`Failed to read log stream: ${message}`);
       throw new InternalServerErrorException('Failed to read log file');
     }
-  }
-
-  private parseLogLine(line: string): AdminLogEntry | null {
-    const trimmed = line.trim();
-    if (!trimmed) return null;
-
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      return {
-        timestamp:
-          typeof parsed.timestamp === 'string' ? parsed.timestamp : undefined,
-        level: typeof parsed.level === 'string' ? parsed.level : undefined,
-        context:
-          typeof parsed.context === 'string' ? parsed.context : undefined,
-        message: this.extractMessage(parsed),
-        stack: typeof parsed.stack === 'string' ? parsed.stack : undefined,
-        ms: typeof parsed.ms === 'string' ? parsed.ms : undefined,
-        raw: parsed,
-      };
-    } catch {
-      return {
-        level: 'unknown',
-        message: trimmed,
-        raw: trimmed,
-      };
-    }
-  }
-
-  private extractMessage(parsed: Record<string, unknown>): string {
-    if (typeof parsed.message === 'string') {
-      return parsed.message;
-    }
-
-    return JSON.stringify(parsed);
-  }
-
-  private matchesFilters(
-    entry: AdminLogEntry,
-    query: ReadLogQueryDto,
-    filters: AdminLogFilter[],
-  ): boolean {
-    const { level, search } = query;
-
-    if (level && (entry.level || '').toLowerCase() !== level.toLowerCase()) {
-      return false;
-    }
-
-    const haystackParts = [
-      entry.timestamp,
-      entry.level,
-      entry.context,
-      entry.message,
-      entry.stack,
-      typeof entry.raw === 'string'
-        ? entry.raw
-        : JSON.stringify(entry.raw ?? ''),
-    ].filter(Boolean) as string[];
-
-    if (filters.length > 0) {
-      for (const filter of filters) {
-        if (!this.matchesFieldFilter(entry, filter)) {
-          return false;
-        }
-      }
-    }
-
-    if (!search) {
-      return true;
-    }
-
-    return haystackParts.join(' ').toLowerCase().includes(search.toLowerCase());
-  }
-
-  private matchesFieldFilter(
-    entry: AdminLogEntry,
-    filter: AdminLogFilter,
-  ): boolean {
-    const fieldValue = this.getFieldValue(entry, filter.field).toLowerCase();
-    const needle = filter.value.toLowerCase();
-    const matched = fieldValue.includes(needle);
-
-    return filter.negated ? !matched : matched;
-  }
-
-  private getFieldValue(
-    entry: AdminLogEntry,
-    field: AdminLogFilter['field'],
-  ): string {
-    switch (field) {
-      case 'timestamp':
-        return entry.timestamp || '';
-      case 'level':
-        return entry.level || '';
-      case 'context':
-        return entry.context || '';
-      case 'message':
-        return entry.message || '';
-      case 'stack':
-        return entry.stack || '';
-      case 'raw':
-        return typeof entry.raw === 'string'
-          ? entry.raw
-          : JSON.stringify(entry.raw ?? '');
-      default:
-        return '';
-    }
-  }
-
-  private parseFilters(rawFilters?: string): AdminLogFilter[] {
-    if (!rawFilters) {
-      return [];
-    }
-
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(rawFilters);
-    } catch {
-      throw new BadRequestException('Invalid filters payload');
-    }
-
-    if (!Array.isArray(parsed)) {
-      throw new BadRequestException('Invalid filters payload');
-    }
-
-    return parsed.map((item) => this.parseSingleFilter(item));
-  }
-
-  private parseSingleFilter(item: unknown): AdminLogFilter {
-    if (!item || typeof item !== 'object') {
-      throw new BadRequestException('Invalid log filter');
-    }
-
-    const field = (item as { field?: unknown }).field;
-    const value = (item as { value?: unknown }).value;
-    const negated = (item as { negated?: unknown }).negated;
-
-    if (
-      typeof field !== 'string' ||
-      !ADMIN_LOG_FILTER_FIELDS.includes(field as AdminLogFilterField)
-    ) {
-      throw new BadRequestException('Invalid log filter field');
-    }
-
-    if (typeof value !== 'string') {
-      throw new BadRequestException('Invalid log filter value');
-    }
-
-    return {
-      field: field as AdminLogFilterField,
-      value,
-      negated: negated === true,
-    };
   }
 
   private pushRingBuffer<T>(buffer: T[], item: T, limit: number): void {

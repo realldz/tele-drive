@@ -1,34 +1,37 @@
-import { Controller, Get, Put, Param, Body, UseGuards } from '@nestjs/common';
-import { SettingsService } from './settings.service';
+import {
+  Body,
+  Controller,
+  Get,
+  NotFoundException,
+  Param,
+  Put,
+  UseGuards,
+} from '@nestjs/common';
 import { AdminGuard } from '../auth/admin.guard';
+import { UpdateSettingDto } from './dto/update-setting.dto';
+import { SettingsService } from './settings.service';
 
 @Controller('settings')
 @UseGuards(AdminGuard)
 export class SettingsController {
   constructor(private readonly settingsService: SettingsService) {}
 
-  /**
-   * GET /settings — Lấy tất cả cấu hình hệ thống (Admin only)
-   */
   @Get()
   findAll() {
     return this.settingsService.findAll();
   }
 
-  /**
-   * GET /settings/:key — Lấy 1 cấu hình (Admin only)
-   */
   @Get(':key')
-  findByKey(@Param('key') key: string) {
-    return this.settingsService.findByKey(key);
+  async findByKey(@Param('key') key: string) {
+    const setting = await this.settingsService.findByKey(key);
+    if (!setting) {
+      throw new NotFoundException(`Setting "${key}" not found`);
+    }
+    return setting;
   }
 
-  /**
-   * PUT /settings/:key — Cập nhật 1 cấu hình (Admin only)
-   * Body: { value: string }
-   */
   @Put(':key')
-  update(@Param('key') key: string, @Body('value') value: string) {
-    return this.settingsService.upsert(key, value);
+  update(@Param('key') key: string, @Body() body: UpdateSettingDto) {
+    return this.settingsService.upsert(key, body.value);
   }
 }

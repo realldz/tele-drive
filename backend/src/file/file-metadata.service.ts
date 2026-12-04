@@ -192,9 +192,7 @@ export class FileMetadataService {
       },
     });
 
-    this.logger.log(
-      `File shared: "${fileRecord.filename}" (fileId: ${id})`,
-    );
+    this.logger.log(`File shared: "${fileRecord.filename}" (fileId: ${id})`);
     return updated;
   }
 

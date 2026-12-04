@@ -28,7 +28,10 @@ const file = {
   telegramFileId: 'PRIVATE',
 };
 
-function selectPublicFields<T extends object>(record: T, select?: Record<string, boolean>) {
+function selectPublicFields<T extends object>(
+  record: T,
+  select?: Record<string, boolean>,
+) {
   if (!select) return record;
   return Object.fromEntries(
     Object.keys(select).map((key) => [key, record[key as keyof T]]),
@@ -40,16 +43,20 @@ function createService() {
     folder: {
       findFirst: jest.fn().mockResolvedValue(root),
       findUnique: jest.fn(),
-      findMany: jest.fn().mockImplementation(
-        ({ select }: { select?: Record<string, boolean> }) =>
-          Promise.resolve([selectPublicFields(folder, select)]),
-      ),
+      findMany: jest
+        .fn()
+        .mockImplementation(
+          ({ select }: { select?: Record<string, boolean> }) =>
+            Promise.resolve([selectPublicFields(folder, select)]),
+        ),
     },
     fileRecord: {
-      findMany: jest.fn().mockImplementation(
-        ({ select }: { select?: Record<string, boolean> }) =>
-          Promise.resolve([selectPublicFields(file, select)]),
-      ),
+      findMany: jest
+        .fn()
+        .mockImplementation(
+          ({ select }: { select?: Record<string, boolean> }) =>
+            Promise.resolve([selectPublicFields(file, select)]),
+        ),
     },
   };
   const service = new FolderService(
@@ -164,5 +171,48 @@ describe('FolderService.getSharedContent public response', () => {
       BadRequestException,
     );
     expect(prisma.fileRecord.findMany).not.toHaveBeenCalled();
+  });
+
+  it('resolves a 307 transfer node redirect URL when a node publicUrl is available', async () => {
+    const prisma = {
+      folder: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ id: 'root', deletedAt: null }),
+      },
+      fileRecord: {
+        findFirst: jest.fn().mockResolvedValue({
+          id: 'file-1',
+          folderId: 'child',
+          status: 'complete',
+          bufferNodeId: null,
+        }),
+      },
+    };
+    const scheduler = {
+      resolveNodeForDownload: jest.fn().mockResolvedValue({
+        nodeId: 'node-sg1',
+        publicUrl: 'https://sg1.dl.example.com',
+      }),
+    };
+    const service = new FolderService(
+      prisma as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      {} as never,
+      scheduler as never,
+    );
+    jest.spyOn(service, 'isDescendantOf').mockResolvedValue(true);
+
+    await expect(
+      service.resolveSharedFolderTransferRedirect(
+        'share-tok',
+        'file-1',
+        'stream',
+      ),
+    ).resolves.toBe(
+      'https://sg1.dl.example.com/folders/share/share-tok/stream/file-1',
+    );
   });
 });

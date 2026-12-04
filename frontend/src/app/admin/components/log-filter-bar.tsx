@@ -1,14 +1,23 @@
 'use client';
 
 import { Loader2, RefreshCw } from 'lucide-react';
-import { formatBytes } from '@/lib/api';
-import { FILTER_FIELDS, createFilter, type FilterPreset, type FilterField, type LogFilter } from './use-admin-logs';
+import { formatBytes, type TransferNodeItem } from '@/lib/api';
+import {
+  FILTER_FIELDS,
+  createFilter,
+  type FilterPreset,
+  type FilterField,
+  type LogFilter,
+} from '@/app/admin/components/use-admin-logs';
 import type { AdminLogFile } from '@/lib/types';
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string;
 
 interface LogFilterBarProps {
   t: Translate;
+  nodes: TransferNodeItem[];
+  selectedNodeId: string;
+  onSelectNode: (nodeId: string) => void;
   files: AdminLogFile[];
   selectedFile: string;
   setSelectedFile: (name: string) => void;
@@ -40,7 +49,8 @@ const PRESETS: Array<[FilterPreset, string]> = [
 
 export default function LogFilterBar(props: LogFilterBarProps) {
   const {
-    t, files, selectedFile, setSelectedFile, selectedMeta, loadingFiles, loadingEntries,
+    t, nodes, selectedNodeId, onSelectNode,
+    files, selectedFile, setSelectedFile, selectedMeta, loadingFiles, loadingEntries,
     level, setLevel, search, setSearch, limit, clampLimit, newestFirst, setNewestFirst,
     preset, applyPreset, filters, setFilters, onRefresh,
   } = props;
@@ -67,7 +77,23 @@ export default function LogFilterBar(props: LogFilterBarProps) {
         ))}
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-[1.3fr_1.6fr_0.85fr_0.75fr_1.3fr] gap-3">
+        <label className="space-y-1">
+          <span className="text-sm font-medium text-gray-700">{t('admin.logsNodeSource')}</span>
+          <select
+            value={selectedNodeId}
+            onChange={(e) => onSelectNode(e.target.value)}
+            className="w-full rounded-lg border border-gray-300 px-3 py-2 bg-white text-sm"
+          >
+            <option value="">{t('admin.logsCoreSource')}</option>
+            {nodes.map((node) => (
+              <option key={node.id} value={node.id}>
+                {node.name} ({t(`admin.nodeRuntime.${node.runtimeState}`)})
+              </option>
+            ))}
+          </select>
+        </label>
+
         <label className="space-y-1">
           <span className="text-sm font-medium text-gray-700">{t('admin.logsFile')}</span>
           <select

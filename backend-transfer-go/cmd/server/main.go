@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -13,163 +16,144 @@ import (
 	echoMiddleware "github.com/labstack/echo/v4/middleware"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/config"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/crypto"
-	"github.com/realldz/tele-drive/backend-transfer-go/internal/db"
+	"github.com/realldz/tele-drive/backend-transfer-go/internal/drain"
 	appGrpc "github.com/realldz/tele-drive/backend-transfer-go/internal/grpc"
+	pb "github.com/realldz/tele-drive/backend-transfer-go/internal/grpc/proto"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/handler"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/logger"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/queue"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/settings"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/storage"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/telegram"
+	"github.com/realldz/tele-drive/backend-transfer-go/internal/token"
 	"github.com/realldz/tele-drive/backend-transfer-go/internal/zip"
 )
 
+type dynamicCORSAllowList struct {
+	mu      sync.RWMutex
+	origins []string
+}
+
+func newDynamicCORSAllowList(initial []string) *dynamicCORSAllowList {
+	return &dynamicCORSAllowList{origins: append([]string(nil), initial...)}
+}
+
+func (d *dynamicCORSAllowList) SetOrigins(origins []string) {
+	if len(origins) == 0 {
+		return
+	}
+	d.mu.Lock()
+	d.origins = append([]string(nil), origins...)
+	d.mu.Unlock()
+}
+
+func (d *dynamicCORSAllowList) AllowOrigin(origin string) (bool, error) {
+	d.mu.RLock()
+	origins := d.origins
+	d.mu.RUnlock()
+
+	if len(origins) == 0 || slices.Contains(origins, "*") {
+		return true, nil
+	}
+	normOrigin := strings.TrimRight(strings.TrimSpace(origin), "/")
+	if normOrigin == "" {
+		return false, nil
+	}
+	for _, rawAllowed := range origins {
+		allowed := strings.TrimRight(strings.TrimSpace(rawAllowed), "/")
+		if allowed == "" {
+			continue
+		}
+		if strings.EqualFold(allowed, normOrigin) {
+			return true, nil
+		}
+		if !strings.Contains(allowed, "://") {
+			if strings.EqualFold("https://"+allowed, normOrigin) ||
+				strings.EqualFold("http://"+allowed, normOrigin) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 func main() {
-	// 1. Load configuration
 	cfg := config.Load()
 
-	// 2. Initialize logger (Winston daily rotate JSON log compat)
-	log, logCloser, err := logger.InitLogger(cfg.LogDir, cfg.LogLevel)
+	log, levelVar, alertHandler, logCloser, err := logger.InitLoggerWithControls(cfg.LogDir, cfg.LogLevel)
 	if err != nil {
 		panic(fmt.Sprintf("Failed to initialize logger: %v", err))
 	}
 	defer logCloser.Close()
 
-	log.Info("Starting backend-transfer service in Go (Phase 2 redesign)")
+	log.Info("Starting backend-transfer Transfer Node",
+		"version", config.NodeVersion,
+		"tunnelConfigured", cfg.CoreTunnelURL != "",
+		"publicUrl", cfg.PublicURL)
 
-	// 3. Connect to Redis (used for stream cookies / tokens / caching metadata)
-	rdb, err := db.ConnectRedis(cfg.RedisURL)
-	if err != nil {
-		log.Error("Failed to connect to Redis", "error", err)
-		panic(err)
-	}
-	defer rdb.Close()
-	log.Info("Connected to Redis")
-
-	// 4. Initialize temp storage
 	tempStorage, err := storage.NewTempStorage(cfg.UploadBufferDir)
 	if err != nil {
 		log.Error("Failed to initialize TempStorage", "error", err)
 		panic(err)
 	}
-	log.Info("Initialized TempStorage", "dir", cfg.UploadBufferDir)
+	log.Info("Initialized local TempStorage", "dir", cfg.UploadBufferDir)
 
-	// 5. Initialize crypto engine
-	cryptoEngine, err := crypto.NewCryptoEngine(cfg.MasterSecret)
+	cryptoEngine, err := crypto.NewDynamicCryptoEngine(cfg.MasterSecret)
 	if err != nil {
 		log.Error("Failed to initialize CryptoEngine", "error", err)
 		panic(err)
 	}
-
-	// 6. Initialize Telegram Client
-	tgClient := telegram.NewTelegramClient(
-		cfg.TelegramAPIRoot,
-		cfg.TelegramChatID,
-		cfg.TelegramBotToken,
-		rdb,
-		cfg.TelegramSendRateLimit,
-	)
+	tokenManager := token.NewManager(cfg.JWTSecret, log)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// 7. Initialize gRPC client (calls NestJS Core API). When GRPC_TLS_* are set
-	// the client presents this service's leaf cert and verifies NestJS against
-	// the internal CA; ServerName "backend-core" must match the NestJS cert SAN
-	// (the dns:/// authority it dials).
-	coreClient, err := appGrpc.NewCoreClient(cfg.NestJSGrpcURL, appGrpc.CoreTLSConfig{
-		CertFile:   cfg.GrpcTLSCert,
-		KeyFile:    cfg.GrpcTLSKey,
-		CAFile:     cfg.GrpcTLSCA,
-		ServerName: "backend-core",
+	coreClient, err := appGrpc.NewCoreClientWithOptions(appGrpc.CoreClientOptions{
+		TunnelURL: cfg.CoreTunnelURL,
+		NodeToken: cfg.NodeToken,
+		DirectURL: cfg.NestJSGrpcURL,
+		TLS: appGrpc.CoreTLSConfig{
+			CertFile:   cfg.GrpcTLSCert,
+			KeyFile:    cfg.GrpcTLSKey,
+			CAFile:     cfg.GrpcTLSCA,
+			ServerName: "backend-core",
+		},
 	}, log)
 	if err != nil {
-		log.Error("Failed to create gRPC client", "error", err)
+		log.Error("Failed to initialize Core gRPC client", "error", err)
 		panic(err)
 	}
 	defer coreClient.Close()
 
-	// Block until NestJS gRPC is ready (retry up to 60s)
-	{
-		ready := false
-		for attempt := 0; attempt < 30; attempt++ {
-			pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
-			pong, pingErr := coreClient.Ping(pingCtx)
-			pingCancel()
-			if pingErr == nil {
-				log.Info("NestJS gRPC ready", "timestamp", pong.Timestamp)
-				ready = true
-				break
-			}
-			log.Warn("NestJS gRPC not ready, retrying...", "attempt", attempt+1, "error", pingErr)
-			select {
-			case <-ctx.Done():
-				break
-			case <-time.After(2 * time.Second):
-			}
-		}
-		if !ready {
-			log.Error("NestJS gRPC unreachable after 30 attempts", "error", "startup_timeout")
-			panic("NestJS gRPC not reachable after 60s")
+	hostname, _ := os.Hostname()
+	botLimiter := telegram.NewRemoteBotRateLimiter(coreClient, hostname, log)
+	tgClient := telegram.NewTelegramClient(cfg.TelegramAPIRoot, cfg.TelegramChatID, cfg.TelegramBotToken, botLimiter)
+	tgClient.SetOnBotUnauthorized(func(botID int64) {
+		log.Warn("Telegram bot returned 401 Unauthorized, reporting to Core", "botId", botID)
+		_ = coreClient.ReportBotUnauthorized(context.Background(), botID)
+	})
+
+	// If local env bot tokens were explicitly supplied (legacy dev mode), initialize them upfront.
+	if cfg.TelegramBotToken != "" && cfg.CoreTunnelURL == "" {
+		if initErr := tgClient.Init(ctx, cfg.TelegramUploadBotTokens); initErr != nil {
+			log.Warn("Initial env TelegramClient.Init failed (will wait for Core ConfigSnapshot)", "error", initErr)
 		}
 	}
 
-	// 8. Initialize Batch Reporter and Worker Pool for uploads
-	// Tune the shared outstanding-counter TTL from config before any chunk enqueues.
-	queue.SetOutstandingTTL(cfg.UploadOutstandingTTL)
-	log.Info("Configured upload outstanding-counter TTL", "ttl", cfg.UploadOutstandingTTL)
-	batchReporter := queue.NewBatchReporter(coreClient, tempStorage, rdb, log, 1*time.Second, 10)
+	outstandingTracker := queue.NewOutstandingTracker()
+	batchReporter := queue.NewBatchReporter(coreClient, tempStorage, outstandingTracker, log, 1*time.Second, 10)
 	defer batchReporter.Stop()
 
 	uploadWorker := queue.NewUploadWorker(coreClient, batchReporter, tgClient, cryptoEngine, tempStorage, log)
-	workerPool := queue.NewWorkerPool(cfg.WorkerPoolSize, uploadWorker, rdb, log)
+	workerPool := queue.NewWorkerPool(cfg.WorkerPoolSize, uploadWorker, outstandingTracker, log)
 	defer workerPool.Stop()
-	log.Info("Initialized internal upload WorkerPool", "size", cfg.WorkerPoolSize)
 
-	// 9. Start gRPC server (TransferService)
-	transferServer := appGrpc.NewTransferServer(log, workerPool, batchReporter, coreClient)
-	go func() {
-		if err := appGrpc.StartGRPCServer(ctx, cfg.GrpcPort, transferServer, cfg.GrpcTLSCert, cfg.GrpcTLSKey, cfg.GrpcTLSCA, log); err != nil {
-			log.Error("gRPC server failed", "error", err)
-		}
-	}()
-	log.Info("gRPC server started", "port", cfg.GrpcPort)
-
-	// Retry Telegram init with backoff (handles nginx DNS race in Docker)
-	{
-		var tgInitErr error
-		for attempt := 0; attempt < 10; attempt++ {
-			tgInitErr = tgClient.Init(ctx, cfg.TelegramUploadBotTokens)
-			if tgInitErr == nil {
-				break
-			}
-			log.Warn("TelegramClient init attempt failed, retrying...", "attempt", attempt+1, "error", tgInitErr)
-			select {
-			case <-ctx.Done():
-				tgInitErr = ctx.Err()
-			case <-time.After(time.Duration(2<<attempt) * time.Second):
-			}
-		}
-		if tgInitErr != nil {
-			log.Error("Failed to initialize TelegramClient after retries", "error", tgInitErr)
-			panic(tgInitErr)
-		}
-	}
-	log.Info("Initialized TelegramClient bot pool", "botCount", len(cfg.TelegramUploadBotTokens)+1)
-
-	// 10b. Initialize Downloader for I/O streaming. The QuotaResolver enforces
-	// the three bandwidth tiers (user/guest daily + per-file) cache-aside: Redis
-	// first, gRPC GetBandwidthQuota on miss. coreClient satisfies quotaFetcher.
-	quotaResolver := telegram.NewQuotaResolver(rdb, coreClient, log)
-	// SettingsResolver pulls admin-dashboard SystemSetting values over gRPC with a
-	// short TTL cache, so runtime config (TTLs, concurrency, multi-thread) applies
-	// without a Go redeploy. Shared by the downloader and the file handler.
+	quotaResolver := telegram.NewQuotaResolver(coreClient, log)
 	settingsResolver := settings.NewResolver(coreClient, log)
 	downloader := telegram.NewDownloader(
 		tgClient,
 		cryptoEngine,
 		tempStorage,
-		rdb,
 		log,
 		cfg.BandwidthCheckEnabled,
 		batchReporter,
@@ -177,38 +161,109 @@ func main() {
 		settingsResolver,
 	)
 
-	// 10c. Initialize ZIP worker (Go-owned archive assembly)
 	zipWorker := zip.NewWorker(coreClient, downloader, tempStorage, log)
 
-	// 10d. Start Redis Stream consumer for async delete + ZIP events. Consumer
-	// group ensures each event is handled by exactly one Go instance (horizontal
-	// scaling); per-instance ConsumerName lets XAUTOCLAIM reclaim a dead instance's
-	// pending entries.
-	redisSubscriber := queue.NewRedisSubscriber(rdb, tgClient, coreClient, zipWorker, queue.SubscriberConfig{
-		Group:        cfg.EventConsumerGroup,
-		ConsumerName: cfg.EventConsumerName,
-		PoolSize:     cfg.EventWorkerPoolSize,
-		ClaimMinIdle: cfg.EventClaimMinIdle,
-	}, log)
+	initialState := drain.StateActive
+	if !cryptoEngine.HasSecret() || !tokenManager.HasSecret() {
+		// Hold new uploads briefly until initial ConfigSnapshot populates secrets & bots.
+		initialState = drain.StatePaused
+	}
+	drainManager := drain.NewManager(drain.Options{
+		InitialState: initialState,
+		Logger:       log,
+		QueueDepthFunc: func() int {
+			return int(workerPool.ActiveCount()) +
+				workerPool.PendingCount() +
+				workerPool.DelayedCount() +
+				zipWorker.ActiveCount()
+		},
+	})
+	defer drainManager.Close()
 
-	redisSubscriber.Start()
-	defer redisSubscriber.Stop()
+	corsAllowList := newDynamicCORSAllowList(cfg.CorsOrigins)
 
-	// 11. Set up Echo Web Server
+	fileHandler := handler.NewFileHandler(
+		coreClient,
+		workerPool,
+		tgClient,
+		cryptoEngine,
+		tempStorage,
+		downloader,
+		tokenManager,
+		drainManager,
+		log,
+		cfg.JWTSecret,
+		cfg.MaxChunkSize,
+		cfg.MaxBufferFileSize,
+		cfg.MaxBufferDiskMb,
+		cfg.S3Domain,
+		settingsResolver,
+		cfg.StreamCookieSameSite,
+	)
+
+	controlLoop := appGrpc.NewControlLoop(appGrpc.ControlLoopOptions{
+		Client:          coreClient,
+		TempStorage:     tempStorage,
+		WorkerPool:      workerPool,
+		BatchReporter:   batchReporter,
+		TelegramClient:  tgClient,
+		CryptoEngine:    cryptoEngine,
+		TokenManager:    tokenManager,
+		DrainManager:    drainManager,
+		ZipController:   zipWorker,
+		AlertsCh:        alertHandler.Alerts(),
+		LogDir:          cfg.LogDir,
+		Hostname:        hostname,
+		Version:         config.NodeVersion,
+		PublicURL:       cfg.PublicURL,
+		InitialBufferMb: cfg.MaxBufferDiskMb,
+		Logger:          log,
+		OnConfigSnapshot: func(snap *pb.ConfigSnapshot) {
+			if len(snap.CorsOrigins) > 0 {
+				corsAllowList.SetOrigins(snap.CorsOrigins)
+			}
+			if snap.LogLevel != "" {
+				levelVar.Set(logger.ParseLevel(snap.LogLevel))
+			}
+			sameSite := config.NormalizeSameSite(snap.StreamCookieSameSite)
+			if snap.StreamCookieSameSite == "" {
+				sameSite = ""
+			}
+			fileHandler.ApplyRuntimeConfig(
+				snap.JwtSecret,
+				snap.S3Domain,
+				sameSite,
+				int64(snap.MaxBufferDiskMb),
+				snap.MaxBufferFileSize,
+			)
+		},
+		OnInvalidateCache: func(fileIDs []string, s3AccessKeys []string) {
+			fileHandler.InvalidateCaches(fileIDs, s3AccessKeys)
+			for _, fid := range fileIDs {
+				quotaResolver.Invalidate(fid)
+			}
+		},
+	})
+
+	go controlLoop.Run(ctx)
+
+	if !cryptoEngine.HasSecret() {
+		log.Info("Waiting up to 15s for initial ConfigSnapshot from Core before opening traffic...")
+		if controlLoop.WaitInitialConfig(ctx, 15*time.Second) {
+			log.Info("Initial ConfigSnapshot received from Core")
+		} else {
+			log.Warn("Core ConfigSnapshot not yet received; HTTP healthcheck will start while tunnel keeps retrying")
+		}
+	}
+
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
 
-	// Map a bandwidth-quota rejection to a JSON 429 for web download/stream
-	// callers (S3 handlers map it to XML themselves before returning). Centralized
-	// here so every download.go caller surfaces the same shape the frontend parses
-	// (api.ts), without each handler repeating the mapping. Other errors fall
-	// through to Echo's default handler.
 	defaultErrorHandler := e.HTTPErrorHandler
 	e.HTTPErrorHandler = func(err error, c echo.Context) {
-		if ble, ok := telegram.AsBandwidthLimitError(err); ok { // Deny must never seed/refresh a CDN cache entry.
+		if ble, ok := telegram.AsBandwidthLimitError(err); ok {
 			c.Response().Header().Set("Cache-Control", "no-store")
-
 			if c.Response().Committed {
 				return
 			}
@@ -224,53 +279,20 @@ func main() {
 		defaultErrorHandler(err, c)
 	}
 
-	// Standard middlewares
 	e.Use(echoMiddleware.Recover())
-
-	// CORS with credentials. A literal "*" origin is spec-invalid together with
-	// AllowCredentials (browsers drop the response), so when the allow-list is
-	// the wildcard we reflect the request origin via AllowOriginFunc instead.
-	// Explicit origins fall through to the standard AllowOrigins match.
-	corsConfig := echoMiddleware.CORSConfig{
+	e.Use(echoMiddleware.CORSWithConfig(echoMiddleware.CORSConfig{
+		AllowOriginFunc:  corsAllowList.AllowOrigin,
 		AllowMethods:     []string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodPatch, http.MethodPost, http.MethodDelete},
 		AllowCredentials: true,
 		ExposeHeaders:    []string{"X-Bandwidth-Reset", "X-Request-ID", "Content-Length", "Content-Range", "ETag"},
-	}
-	if corsHasWildcard(cfg.CorsOrigins) {
-		corsConfig.AllowOriginFunc = func(origin string) (bool, error) { return true, nil }
-		log.Info("CORS configured", "mode", "reflect-any", "origins", cfg.CorsOrigins)
-	} else {
-		corsConfig.AllowOrigins = cfg.CorsOrigins
-		log.Info("CORS configured", "mode", "allow-list", "origins", cfg.CorsOrigins)
-	}
-	e.Use(echoMiddleware.CORSWithConfig(corsConfig))
-	log.Info("Stream cookie SameSite mode", "sameSite", cfg.StreamCookieSameSite)
+	}))
 
-	fileHandler := handler.NewFileHandler(
-		coreClient,
-		rdb,
-		workerPool,
-		tgClient,
-		cryptoEngine,
-		tempStorage,
-		downloader,
-		log,
-		cfg.JWTSecret,
-		cfg.MaxChunkSize,
-		cfg.MaxBufferFileSize,
-		cfg.S3Domain,
-		settingsResolver,
-		cfg.StreamCookieSameSite,
-	)
 	fileHandler.RegisterRoutes(e)
-	// S3 data-plane routes (GET object) — mounted at root, gated by S3 host filter.
 	fileHandler.RegisterS3Routes(e)
 
-	// Graceful shutdown listener
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
 
-	// Start Echo Server
 	addr := fmt.Sprintf(":%d", cfg.Port)
 	log.Info("HTTP server starting", "addr", addr)
 	go func() {
@@ -283,7 +305,8 @@ func main() {
 	<-quit
 	log.Info("Shutdown signal received. Starting graceful shutdown sequence...")
 
-	// Stop accepting new requests
+	drainManager.SetDesiredState(drain.StatePaused)
+
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer shutdownCancel()
 	if err := e.Shutdown(shutdownCtx); err != nil {
@@ -291,32 +314,16 @@ func main() {
 	}
 	log.Info("1. HTTP server stopped (rejecting new requests)")
 
-	// Tell workers to stop accepting new internal jobs
 	cancel()
 
-	// Wait for active workers to finish their current chunk
 	log.Info("2. Waiting for active workers to finish (max 30s)...")
 	workerPool.WaitForCompletion(30 * time.Second)
 
-	// Flush any pending results to NestJS
 	log.Info("3. Flushing pending gRPC results...")
 	batchReporter.Stop()
 
-	// Close connections
-	log.Info("4. Closing connections...")
-	coreClient.Close()
+	log.Info("4. Closing Core tunnel connection...")
+	_ = coreClient.Close()
 
 	log.Info("Graceful shutdown complete")
-}
-
-// corsHasWildcard reports whether the CORS allow-list contains "*". A wildcard
-// origin cannot be sent literally alongside AllowCredentials, so callers reflect
-// the request origin instead.
-func corsHasWildcard(origins []string) bool {
-	for _, o := range origins {
-		if o == "*" {
-			return true
-		}
-	}
-	return false
 }

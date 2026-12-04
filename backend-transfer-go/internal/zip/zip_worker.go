@@ -3,6 +3,7 @@ package zip
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"path"
@@ -35,7 +36,7 @@ type Worker struct {
 	logger      *slog.Logger
 
 	mu      sync.Mutex
-	running map[string]struct{}
+	running map[string]context.CancelFunc
 }
 
 func NewWorker(client CoreClient, downloader *telegram.Downloader, tempStorage *storage.TempStorage, logger *slog.Logger) *Worker {
@@ -44,33 +45,66 @@ func NewWorker(client CoreClient, downloader *telegram.Downloader, tempStorage *
 		downloader:  downloader,
 		tempStorage: tempStorage,
 		logger:      logger,
-		running:     make(map[string]struct{}),
+		running:     make(map[string]context.CancelFunc),
 	}
+}
+
+// ActiveCount returns the number of ZIP assembly jobs currently running on this node.
+func (w *Worker) ActiveCount() int {
+	w.mu.Lock()
+	n := len(w.running)
+	w.mu.Unlock()
+	return n
+}
+
+// Cancel aborts an in-flight ZIP job (if running) and removes any assembled parts.
+func (w *Worker) Cancel(jobID string) bool {
+	w.mu.Lock()
+	cancelFn, ok := w.running[jobID]
+	if ok {
+		delete(w.running, jobID)
+	}
+	w.mu.Unlock()
+
+	if ok && cancelFn != nil {
+		cancelFn()
+		w.logger.Info("ZIP job cancelled", "jobId", jobID)
+	}
+	w.cleanup(jobID)
+	return ok
 }
 
 // Process runs a single ZIP job asynchronously. It is safe to call concurrently
 // for different jobIDs; duplicate jobIDs already in progress are ignored.
 func (w *Worker) Process(jobID string) {
+	jobCtx, cancel := context.WithCancel(context.Background())
+
 	w.mu.Lock()
 	if _, ok := w.running[jobID]; ok {
 		w.mu.Unlock()
+		cancel()
 		w.logger.Warn("ZIP job already running, ignoring duplicate", "jobId", jobID)
 		return
 	}
-	w.running[jobID] = struct{}{}
+	w.running[jobID] = cancel
 	w.mu.Unlock()
 
 	go func() {
 		defer func() {
+			cancel()
 			w.mu.Lock()
 			delete(w.running, jobID)
 			w.mu.Unlock()
 		}()
 
-		if err := w.run(jobID); err != nil {
+		if err := w.run(jobCtx, jobID); err != nil {
+			if errors.Is(err, context.Canceled) {
+				w.cleanup(jobID)
+				return
+			}
 			w.logger.Error("ZIP job failed", "jobId", jobID, "error", err)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
+			ctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer rcancel()
 			if rerr := w.client.ReportZipFailed(ctx, jobID, err.Error()); rerr != nil {
 				w.logger.Error("Failed to report ZIP failure", "jobId", jobID, "error", rerr)
 			}
@@ -79,9 +113,7 @@ func (w *Worker) Process(jobID string) {
 	}()
 }
 
-func (w *Worker) run(jobID string) error {
-	ctx := context.Background()
-
+func (w *Worker) run(ctx context.Context, jobID string) error {
 	entries, err := w.client.CollectZipEntries(ctx, jobID)
 	if err != nil {
 		return fmt.Errorf("collect entries: %w", err)
@@ -120,7 +152,6 @@ func (w *Worker) createZip(ctx context.Context, jobID string, entries []*pb.ZipE
 	seenPaths := make(map[string]bool)
 	processed := int32(0)
 
-	// part state
 	var pw *partWriter
 	openPart := func() error {
 		key := fmt.Sprintf("zip/%s/part%03d.zip", jobID, partIndex)
@@ -154,7 +185,10 @@ func (w *Worker) createZip(ctx context.Context, jobID string, entries []*pb.ZipE
 	}
 
 	for _, entry := range entries {
-		// Split when the current archive is non-empty and would exceed PartSize.
+		if err := ctx.Err(); err != nil {
+			_ = closePart()
+			return nil, 0, err
+		}
 		if pw.Written() > 0 && pw.Written()+entry.Size > PartSize {
 			if err := closePart(); err != nil {
 				return nil, 0, err
@@ -168,7 +202,10 @@ func (w *Worker) createZip(ctx context.Context, jobID string, entries []*pb.ZipE
 		relPath := uniquePath(entry.RelativePath, seenPaths)
 
 		if err := w.appendFile(ctx, pw.zw, relPath, entry.FileRecordId); err != nil {
-			// Skip unreadable files rather than failing the whole archive.
+			if errors.Is(err, context.Canceled) {
+				_ = closePart()
+				return nil, 0, err
+			}
 			w.logger.Warn("Skipping file in ZIP", "jobId", jobID, "fileId", entry.FileRecordId, "path", entry.RelativePath, "error", err)
 		}
 
@@ -205,7 +242,6 @@ func (w *Worker) appendFile(ctx context.Context, zw *zip.Writer, relPath, fileID
 }
 
 func (w *Worker) cleanup(jobID string) {
-	// Best-effort removal of any partial parts already written.
 	for i := 0; i < 256; i++ {
 		key := fmt.Sprintf("zip/%s/part%03d.zip", jobID, i)
 		if !w.tempStorage.Exists(key) {
@@ -215,7 +251,6 @@ func (w *Worker) cleanup(jobID string) {
 	}
 }
 
-// uniquePath ensures relative paths are unique within the archive.
 func uniquePath(relPath string, seen map[string]bool) string {
 	if !seen[relPath] {
 		seen[relPath] = true

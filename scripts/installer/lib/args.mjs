@@ -1,21 +1,15 @@
 // scripts/installer/lib/args.mjs
 // Parse installer CLI flags into a structured, validated object.
 
-import { TOPOLOGIES } from './topology.mjs';
+import { TOPOLOGIES, normalizeTopology } from './topology.mjs';
 
-// Image deploy mode: "ghcr" pulls the prebuilt images CI publishes
-// (ghcr.io/<owner>/tele-drive-* via a docker-compose*.ghcr.yml overlay); "build"
-// compiles them on this host like the installer did before GHCR existed.
 const IMAGE_SOURCES = ['ghcr', 'build'];
 
-// Docker tag charset — sha-1a2b3c4, master, 1.2.3. Disallows everything a shell
-// or compose interpolation could misread.
 export const isImageTag = (v) =>
   /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v || '')
     ? null
     : 'must be a valid image tag (letters, digits, . _ -)';
-// Registry/repository path (ghcr.io/realldz/tele-drive). Lowercase: GHCR paths
-// are lowercase — the CI workflow lowercases the owner before pushing.
+
 export const isImagePrefix = (v) =>
   /^[a-z0-9][a-z0-9./_-]*$/.test(v || '')
     ? null
@@ -29,7 +23,7 @@ export function parseArgs(argv) {
   };
   for (const arg of argv) {
     if (arg === '--build') { out.source = 'build'; continue; }
-    if (arg === '--no-build') { out.source = 'ghcr'; continue; } // legacy alias for the new default
+    if (arg === '--no-build') { out.source = 'ghcr'; continue; }
     if (arg === '--non-interactive') { out.interactive = false; continue; }
     if (arg.startsWith('--source=')) {
       const v = arg.slice('--source='.length);
@@ -52,8 +46,9 @@ export function parseArgs(argv) {
       continue;
     }
     if (arg.startsWith('--topology=')) {
-      const v = arg.slice('--topology='.length);
-      if (!TOPOLOGIES.includes(v)) out.errors.push(`invalid --topology: ${v} (expected ${TOPOLOGIES.join('|')})`);
+      const raw = arg.slice('--topology='.length);
+      const v = normalizeTopology(raw);
+      if (!TOPOLOGIES.includes(v)) out.errors.push(`invalid --topology: ${raw} (expected ${TOPOLOGIES.join('|')}|transfer)`);
       else out.topology = v;
       continue;
     }

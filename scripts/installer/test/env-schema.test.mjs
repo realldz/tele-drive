@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   isExact32, isNumeric, isPositiveInt, isIpv4, isFilename, isHostname,
+  isTunnelUrl, isNodeToken,
   fieldsFor, validateValues, isCdnMode, isCdnTtl, isCdnWindow, isPurgeProvider, isZoneId, isOriginUrl, isCdnPublicS3Mode,
   isPort, isDbHost, isDbIdentifier, isDbPassword, deriveValues,
 } from '../lib/env-schema.mjs';
@@ -29,35 +30,60 @@ test('isIpv4 accepts dotted quads, rejects garbage', () => {
   assert.notEqual(isIpv4('nope'), null);
 });
 
-test('fieldsFor(mono) includes MASTER_SECRET and telegram creds', () => {
+test('isTunnelUrl accepts ws:// and wss:// URLs, rejects http:// or spaces', () => {
+  assert.equal(isTunnelUrl('wss://app.example.com/api/v1/internal/node-tunnel'), null);
+  assert.equal(isTunnelUrl('ws://backend-core:3001/v1/internal/node-tunnel'), null);
+  assert.notEqual(isTunnelUrl('https://app.example.com/api/v1/internal/node-tunnel'), null);
+  assert.notEqual(isTunnelUrl('wss://bad host/tunnel'), null);
+});
+
+test('isNodeToken accepts tdn_ tokens and bootstrap tokens, rejects short or spaced values', () => {
+  assert.equal(isNodeToken('tdn_0123456789abcdef0123456789abcdef0123456789abcdef'), null);
+  assert.equal(isNodeToken('tele-drive-local-node-token'), null);
+  assert.notEqual(isNodeToken('short'), null);
+  assert.notEqual(isNodeToken('tdn_has space'), null);
+});
+
+test('fieldsFor(mono) includes LOCAL_NODE_BOOTSTRAP_TOKEN, MASTER_SECRET, and telegram creds', () => {
   const keys = fieldsFor('mono').map((f) => f.key);
   assert.ok(keys.includes('TELEGRAM_API_ID'));
+  assert.ok(keys.includes('LOCAL_NODE_BOOTSTRAP_TOKEN'));
   assert.ok(keys.includes('MASTER_SECRET'));
   assert.ok(keys.includes('REDIS_PASSWORD'));
 });
 
-test('fieldsFor(core) includes CORE_PRIVATE_IP + GO_HOST', () => {
+test('fieldsFor(core) is pure control plane (omits GO_HOST, CORE_PRIVATE_IP, UPLOAD_BUFFER_NFS)', () => {
   const keys = fieldsFor('core').map((f) => f.key);
-  assert.ok(keys.includes('CORE_PRIVATE_IP'));
-  assert.ok(keys.includes('GO_HOST'));
+  assert.ok(keys.includes('APP_DOMAIN'));
+  assert.ok(keys.includes('REDIS_PASSWORD'));
+  assert.ok(keys.includes('MASTER_SECRET'));
+  for (const legacy of ['GO_HOST', 'CORE_PRIVATE_IP', 'UPLOAD_BUFFER_NFS']) {
+    assert.ok(!keys.includes(legacy), legacy);
+  }
 });
 
-test('fieldsFor(go) includes GO_PRIVATE_IP + CORE_HOST', () => {
-  const keys = fieldsFor('go').map((f) => f.key);
-  assert.ok(keys.includes('GO_PRIVATE_IP'));
-  assert.ok(keys.includes('CORE_HOST'));
-});
-
-test('fieldsFor(go) includes transfer-domain + SSL fields', () => {
-  const keys = fieldsFor('go').map((f) => f.key);
-  assert.ok(keys.includes('TRANSFER_DOMAIN'));
-  assert.ok(keys.includes('SSL_CERT_FILE'));
-  assert.ok(keys.includes('SSL_KEY_FILE'));
+test('fieldsFor(go/transfer) is standalone .env.transfer only (no NFS, Redis, private IPs, or backend/.env)', () => {
+  for (const name of ['go', 'transfer']) {
+    const fields = fieldsFor(name);
+    const keys = fields.map((f) => f.key);
+    assert.ok(fields.every((f) => f.file === '.env.transfer'));
+    assert.ok(keys.includes('CORE_TUNNEL_URL'));
+    assert.ok(keys.includes('NODE_TOKEN'));
+    assert.ok(keys.includes('TRANSFER_DOMAIN'));
+    assert.ok(keys.includes('S3_DOMAIN'));
+    assert.ok(keys.includes('SSL_CERT_FILE'));
+    assert.ok(keys.includes('SSL_KEY_FILE'));
+    assert.ok(keys.includes('TELEGRAM_API_ID'));
+    assert.ok(keys.includes('TELEGRAM_API_HASH'));
+    for (const removed of ['CORE_HOST', 'GO_PRIVATE_IP', 'UPLOAD_BUFFER_NFS', 'REDIS_PASSWORD', 'MASTER_SECRET', 'DATABASE_URL']) {
+      assert.ok(!keys.includes(removed), removed);
+    }
+  }
 });
 
 test('isFilename accepts bare names + empty, rejects paths', () => {
   assert.equal(isFilename('cert.pem'), null);
-  assert.equal(isFilename(''), null); // optional → empty allowed
+  assert.equal(isFilename(''), null);
   assert.notEqual(isFilename('a/b.pem'), null);
   assert.notEqual(isFilename('a\\b.pem'), null);
 });
@@ -69,22 +95,20 @@ test('isHostname accepts bare host, rejects scheme/path', () => {
   assert.notEqual(isHostname('dl.example.com/files'), null);
 });
 
-test('validateValues(go) fails without TRANSFER_DOMAIN, passes with it + blank SSL', () => {
+test('validateValues(go) validates CORE_TUNNEL_URL, NODE_TOKEN, TRANSFER_DOMAIN, and S3_DOMAIN distinctness', () => {
   const base = {
-    CORE_HOST: 'core.internal',
-    GO_PRIVATE_IP: '10.0.0.2',
-    UPLOAD_BUFFER_NFS: '/mnt/buffer',
-    REDIS_PASSWORD: 'shared',
+    CORE_TUNNEL_URL: 'wss://app.example.com/api/v1/internal/node-tunnel',
+    NODE_TOKEN: 'tdn_0123456789abcdef0123456789abcdef0123456789abcdef',
     TELEGRAM_API_ID: '123456',
     TELEGRAM_API_HASH: 'abcdef0123456789abcdef0123456789',
-    TELEGRAM_BOT_TOKEN: '123:abc',
-    TELEGRAM_CHAT_ID: '-100123',
-    DATABASE_URL: 'postgresql://u:p@core:5432/app',
-    JWT_SECRET: 'jwtsecret',
-    MASTER_SECRET: 'a'.repeat(32),
   };
   assert.ok(validateValues('go', base).some((e) => e.startsWith('TRANSFER_DOMAIN')));
   assert.deepEqual(validateValues('go', { ...base, TRANSFER_DOMAIN: 'dl.example.com' }), []);
+  assert.deepEqual(validateValues('go', { ...base, TRANSFER_DOMAIN: 'dl.example.com', S3_DOMAIN: 's3.example.com' }), []);
+  assert.ok(
+    validateValues('go', { ...base, TRANSFER_DOMAIN: 'dl.example.com', S3_DOMAIN: 'dl.example.com' })
+      .some((e) => e.startsWith('S3_DOMAIN')),
+  );
 });
 
 test('validateValues reports missing required and bad values', () => {
@@ -164,6 +188,7 @@ test('validateValues accepts a full CDN set and rejects bad mode', () => {
   assert.ok(validateValues('mono', { ...base, CDN_CACHE_MODE: 'elite' })
     .some((e) => e.startsWith('CDN_CACHE_MODE')));
 });
+
 test('isCdnPublicS3Mode accepts inherit and the cache modes', () => {
   assert.equal(isCdnPublicS3Mode('inherit'), null);
   assert.equal(isCdnPublicS3Mode('full'), null);
@@ -195,7 +220,6 @@ test('db-only validators: port, host, identifier, password', () => {
 test('fieldsFor(db) is just bind IP + Postgres credentials', () => {
   const keys = fieldsFor('db').map((f) => f.key);
   assert.deepEqual(keys, ['DB_PRIVATE_IP', 'DB_PORT', 'POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_PASSWORD']);
-  // No backend/Redis/telegram fields: a db host runs none of those processes.
   for (const k of ['DATABASE_URL', 'REDIS_PASSWORD', 'TELEGRAM_BOT_TOKEN', 'MASTER_SECRET']) {
     assert.ok(!keys.includes(k), k);
   }
@@ -208,9 +232,6 @@ test('validateValues(db) requires DB_PRIVATE_IP and tolerates a blank password',
 });
 
 const CORE_BASE = {
-  GO_HOST: '10.0.0.2',
-  CORE_PRIVATE_IP: '10.0.0.1',
-  UPLOAD_BUFFER_NFS: '/mnt/buffer',
   REDIS_PASSWORD: 'redispass',
   TELEGRAM_BOT_TOKEN: '123:abc',
   TELEGRAM_CHAT_ID: '-100123',
@@ -230,7 +251,6 @@ test('deriveValues builds DATABASE_URL only for an external-db core host', () =>
   assert.deepEqual(deriveValues('core', {}), []);
   assert.deepEqual(deriveValues('core', { DB_HOST: '', POSTGRES_PASSWORD: 'pw' }), []);
   assert.deepEqual(deriveValues('mono', { DB_HOST: '10.0.0.9', POSTGRES_PASSWORD: 'pw' }), []);
-  // No password → no URL (validation already failed the run).
   assert.deepEqual(deriveValues('core', { DB_HOST: '10.0.0.9', POSTGRES_PASSWORD: '' }), []);
 
   const [d] = deriveValues('core', {
@@ -257,7 +277,6 @@ test('validateValues(core) accepts an empty DATABASE_URL when it will be derived
     POSTGRES_PASSWORD: 'pw',
   });
   assert.deepEqual(errs, []);
-  // Without DB_HOST the field is still mandatory: nothing would derive it.
   assert.ok(validateValues('core', { ...CORE_BASE, DATABASE_URL: '' }).some((e) => e.startsWith('DATABASE_URL')));
 });
 

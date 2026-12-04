@@ -51,5 +51,15 @@ describe('transfer-url.util', () => {
         'https://transfer.example.com/files/d/tok',
       );
     });
+
+    it('prefers explicit nodePublicUrl over PUBLIC_TRANSFER_URL fallback', () => {
+      process.env.PUBLIC_TRANSFER_URL = 'https://fallback.example.com';
+      expect(
+        buildTransferUrl('/files/d/tok', 'https://sg1.dl.example.com///'),
+      ).toBe('https://sg1.dl.example.com/files/d/tok');
+      expect(buildTransferUrl('/files/d/tok', null)).toBe(
+        'https://fallback.example.com/files/d/tok',
+      );
+    });
   });
 });

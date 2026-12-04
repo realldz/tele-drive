@@ -106,7 +106,6 @@ describe('transfer-cache.util', () => {
   });
 });
 
-
 describe('resolvePublicS3Mode', () => {
   it('inherit / empty falls back to the base mode (null signal)', () => {
     expect(resolvePublicS3Mode('inherit', 'revalidate')).toBeNull();

@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useParams } from 'next/navigation';
 import toast from 'react-hot-toast';
+import { AlertCircle, ArrowLeft, Loader2, RefreshCw } from 'lucide-react';
+import Button from '@/components/atoms/button';
 import {
   fetchAdminUserBasic,
   fetchUserFiles,
@@ -30,7 +32,8 @@ export default function AdminUserFilesPage() {
   const [files, setFiles] = useState<AdminUserFile[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const [hasMore, setHasMore] = useState(true);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loadingMore, setLoadingMore] = useState(false);
   const [fileSearch, setFileSearch] = useState('');
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -41,6 +44,7 @@ export default function AdminUserFilesPage() {
   const loadInitial = useCallback(
     async (search?: string) => {
       setLoading(true);
+      setLoadError(null);
       setCursor(null);
       setHasMore(true);
       try {
@@ -53,7 +57,9 @@ export default function AdminUserFilesPage() {
         setCursor(fileData.nextCursor);
         setHasMore(fileData.nextCursor !== null);
       } catch (err: unknown) {
-        toast.error(getApiErrorMessage(err, t('admin.fetchUserFilesError')));
+        const msg = getApiErrorMessage(err, t('admin.fetchUserFilesError'));
+        setLoadError(msg);
+        toast.error(msg);
       } finally {
         setLoading(false);
       }
@@ -91,8 +97,27 @@ export default function AdminUserFilesPage() {
     [loadInitial],
   );
 
+  if (loading && !user) {
+    return <Loader2 className="animate-spin text-blue-500 mx-auto mt-8" size={24} />;
+  }
+
   if (!user) {
-    return null;
+    return (
+      <div className="max-w-7xl mx-auto">
+        <div className="bg-white rounded-2xl border border-gray-200 shadow-sm p-8 text-center space-y-4">
+          <AlertCircle className="text-red-500 mx-auto" size={44} />
+          <p className="text-gray-700 text-sm">{loadError || t('admin.fetchUserFilesError')}</p>
+          <div className="flex items-center justify-center gap-2">
+            <Button variant="secondary" leftIcon={<ArrowLeft size={16} />} onClick={() => navigate.push('/admin/users')}>
+              {t('admin.users')}
+            </Button>
+            <Button leftIcon={<RefreshCw size={16} />} onClick={() => void loadInitial(fileSearch.trim() || undefined)}>
+              {t('actions.retry')}
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -107,6 +132,7 @@ export default function AdminUserFilesPage() {
         hasMore={hasMore}
         fileSearch={fileSearch}
         onFileSearch={handleSearch}
+        onRefresh={() => void loadInitial(fileSearch.trim() || undefined)}
         onLoadMore={loadMore}
         onBack={() => navigate.push('/admin/users')}
         onDeleteFile={(fileId) => setConfirmDeleteId(fileId)}

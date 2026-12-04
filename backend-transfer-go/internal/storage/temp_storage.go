@@ -23,7 +23,6 @@ func NewTempStorage(baseDir string) (*TempStorage, error) {
 // safeJoin resolves key relative to baseDir and rejects any path that would
 // escape outside baseDir (path traversal guard).
 func (s *TempStorage) safeJoin(key string) (string, error) {
-	// filepath.Clean removes ".." components; Join then re-anchors to baseDir.
 	resolved := filepath.Join(s.baseDir, filepath.Clean("/"+key))
 	if !strings.HasPrefix(resolved, filepath.Clean(s.baseDir)+string(filepath.Separator)) &&
 		resolved != filepath.Clean(s.baseDir) {
@@ -167,6 +166,45 @@ func (s *TempStorage) Exists(key string) bool {
 	return err == nil
 }
 
+// ListBufferedKeys returns slash-normalized relative keys for all buffered upload
+// files and chunks on local disk, skipping the zip/ archive workspace directory.
+// Sent in NodeHello so Core can reconcile orphaned vs pending buffered uploads.
+func (s *TempStorage) ListBufferedKeys() ([]string, error) {
+	cleanBase := filepath.Clean(s.baseDir)
+	keys := make([]string, 0)
+
+	err := filepath.WalkDir(cleanBase, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if path == cleanBase {
+			return nil
+		}
+		rel, rErr := filepath.Rel(cleanBase, path)
+		if rErr != nil {
+			return nil
+		}
+		norm := filepath.ToSlash(rel)
+		if d.IsDir() {
+			if norm == "zip" || strings.HasPrefix(norm, "zip/") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(norm, "zip/") {
+			return nil
+		}
+		if d.Type().IsRegular() {
+			keys = append(keys, norm)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list buffered keys: %w", err)
+	}
+	return keys, nil
+}
+
 func (s *TempStorage) GetUsedBytes() (int64, error) {
 	return s.getDirSize(s.baseDir)
 }
@@ -175,7 +213,7 @@ func (s *TempStorage) getDirSize(dirPath string) (int64, error) {
 	var size int64
 	err := filepath.Walk(dirPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil // ignore path-specific errors
+			return nil
 		}
 		if !info.IsDir() {
 			size += info.Size()

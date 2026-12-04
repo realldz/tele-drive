@@ -20,6 +20,13 @@ test('parses topology and scale', () => {
   assert.deepEqual(a.errors, []);
 });
 
+test('accepts --topology=transfer as alias for go', () => {
+  const a = parseArgs(['--topology=transfer', '--non-interactive']);
+  assert.equal(a.topology, 'go');
+  assert.equal(a.interactive, false);
+  assert.deepEqual(a.errors, []);
+});
+
 test('parses the db-only topology', () => {
   const a = parseArgs(['--topology=db', '--non-interactive']);
   assert.equal(a.topology, 'db');

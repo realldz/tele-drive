@@ -1,26 +1,26 @@
 import { Module } from '@nestjs/common';
-import { GrpcCoreController } from './grpc-core.controller';
-import { GrpcTransferModule } from './grpc-transfer.module';
-import { PrismaModule } from '../prisma/prisma.module';
-import { FolderModule } from '../folder/folder.module';
-import { DownloadZipModule } from '../download-zip/download-zip.module';
-import { S3AuthService } from '../s3/s3-auth.service';
-import { S3Service } from '../s3/s3.service';
 import { CryptoModule } from '../crypto/crypto.module';
+import { DownloadZipModule } from '../download-zip/download-zip.module';
+import { FileModule } from '../file/file.module';
+import { FolderModule } from '../folder/folder.module';
+import { PrismaModule } from '../prisma/prisma.module';
+import { S3Module } from '../s3/s3.module';
+import { TransferNodeModule } from '../transfer-node/transfer-node.module';
+import { GrpcCoreController } from './grpc-core.controller';
+import { GrpcNodeStreamService } from './grpc-node-stream.service';
 
 @Module({
   imports: [
     PrismaModule,
     FolderModule,
-    GrpcTransferModule,
+    FileModule,
     DownloadZipModule,
     CryptoModule,
+    S3Module,
+    TransferNodeModule,
   ],
   controllers: [GrpcCoreController],
-  // S3AuthService + S3Service are provided here (not via S3Module import) so the
-  // gRPC handlers can decrypt secrets and resolve bucket/key → FileRecord without
-  // dragging in S3's full controller/guard graph. CacheService (S3Service dep) is
-  // global. PrismaModule already imported.
-  providers: [S3AuthService, S3Service],
+  providers: [GrpcNodeStreamService],
+  exports: [GrpcNodeStreamService],
 })
 export class GrpcCoreModule {}

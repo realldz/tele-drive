@@ -1,32 +1,33 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { validateAndNormalizeSetting } from './dto/update-setting.dto';
 
-/** Giá trị mặc định seed khi hệ thống khởi tạo lần đầu */
-const DEFAULT_SETTINGS: Record<string, string> = {
-  REGISTRATION_ENABLED: 'true', // Cho phép người dùng mới tự đăng ký tài khoản
-  DEFAULT_USER_QUOTA: '15000000000', // 15 GB
-  DEFAULT_GUEST_BANDWIDTH: '1000000000', // 1 GB/day
-  DEFAULT_FILE_DOWNLOAD_LIMIT: '0', // 0 = không giới hạn
-  DEFAULT_DAILY_BANDWIDTH_LIMIT: '0', // 0 = không giới hạn
-  ENABLE_MULTI_THREAD_DOWNLOAD: 'true', // Cho phép download managers (IDM) dùng multi-thread
-  MAX_CONCURRENT_CHUNKS: '3', // Số chunk tối đa 1 client upload đồng thời
-  DOWNLOAD_URL_TTL_SECONDS: '300', // 5 phút — thời hạn signed download URL
-  PREVIEW_URL_TTL_SECONDS: '3600', // 1 giờ — thời hạn signed preview URL
-  STREAM_COOKIE_TTL_SECONDS: '3600', // 1 giờ — thời hạn stream cookie
-  S3_PUBLIC_ACCESS_ENABLED: 'true', // Cho phép public S3 bucket access toàn cục
-  MAX_BUFFER_FILE_SIZE: '52428800', // 50 MB - kích thước file đệm tối đa
-  MAX_BUFFER_DISK_MB: '2048', // 2 GB - dung lượng đệm tối đa trên đĩa
-  DISPATCH_CONCURRENCY: '0', // Số worker chạy song song (0 = tự động)
-  BUFFER_TTL_HOURS: '24', // 24 giờ - thời gian hết hạn của tệp đệm
-  BUFFER_MAX_RETRIES: '3', // 3 lần - số lần thử lại tối đa khi đồng bộ lỗi
+export type SettingChangeListener = (
+  key: string,
+  value: string,
+) => void | Promise<void>;
+
+/** Default settings seeded on initial startup when absent */
+export const DEFAULT_SETTINGS: Record<string, string> = {
+  REGISTRATION_ENABLED: 'true',
+  DEFAULT_USER_QUOTA: '15000000000',
+  DEFAULT_GUEST_BANDWIDTH: '1000000000',
+  DEFAULT_FILE_DOWNLOAD_LIMIT: '0',
+  DEFAULT_DAILY_BANDWIDTH_LIMIT: '0',
+  ENABLE_MULTI_THREAD_DOWNLOAD: 'true',
+  MAX_CONCURRENT_CHUNKS: '3',
+  DOWNLOAD_URL_TTL_SECONDS: '300',
+  PREVIEW_URL_TTL_SECONDS: '3600',
+  STREAM_COOKIE_TTL_SECONDS: '3600',
+  S3_PUBLIC_ACCESS_ENABLED: 'true',
+  MAX_BUFFER_FILE_SIZE: '52428800',
+  MAX_BUFFER_DISK_MB: '2048',
+  DISPATCH_CONCURRENCY: '0',
+  BUFFER_TTL_HOURS: '24',
+  BUFFER_MAX_RETRIES: '3',
+  TRANSFER_OFFLINE_GRACE_MINUTES: '30',
 };
 
-/**
- * Feature settings that may be pre-seeded from the host environment. Only rows
- * that do not exist yet are created; a matching process.env value is required.
- * Cached/derived readers: backend getCachedSetting(), Go settings.Resolver
- * (via gRPC GetSystemSettings from this same table).
- */
 const ENV_SEEDED_SETTINGS = [
   'CDN_CACHE_MODE',
   'CDN_CACHE_TTL_SECONDS',
@@ -38,20 +39,41 @@ const ENV_SEEDED_SETTINGS = [
 export class SettingsService implements OnModuleInit {
   private readonly logger = new Logger(SettingsService.name);
 
-  /** In-memory cache for getCachedSetting() */
   private readonly settingsCache = new Map<
     string,
     { value: unknown; expiry: number }
   >();
-  private readonly DEFAULT_CACHE_TTL_MS = 30_000; // 30 seconds
+  private readonly changeListeners: SettingChangeListener[] = [];
+  private readonly DEFAULT_CACHE_TTL_MS = 30_000;
 
   constructor(private readonly prisma: PrismaService) {}
 
-  /**
-   * Seed giá trị mặc định khi module khởi tạo (chỉ tạo nếu chưa tồn tại)
-   */
+  registerChangeListener(listener: SettingChangeListener): void {
+    this.changeListeners.push(listener);
+  }
+
   async onModuleInit() {
     let seeded = 0;
+
+    // Migrate legacy lowercase transfer_offline_grace_minutes if present
+    const legacyGrace = await this.prisma.systemSetting.findUnique({
+      where: { key: 'transfer_offline_grace_minutes' },
+    });
+    if (legacyGrace) {
+      const canonicalGrace = await this.prisma.systemSetting.findUnique({
+        where: { key: 'TRANSFER_OFFLINE_GRACE_MINUTES' },
+      });
+      if (!canonicalGrace) {
+        await this.prisma.systemSetting.create({
+          data: {
+            key: 'TRANSFER_OFFLINE_GRACE_MINUTES',
+            value: legacyGrace.value,
+          },
+        });
+        seeded++;
+      }
+    }
+
     for (const [key, value] of Object.entries(DEFAULT_SETTINGS)) {
       const existing = await this.prisma.systemSetting.findUnique({
         where: { key },
@@ -62,10 +84,6 @@ export class SettingsService implements OnModuleInit {
       }
     }
 
-    // Env-seeded feature keys: when the host sets these env vars, seed them
-    // into SystemSetting so BOTH backend roles and the Go data plane (which
-    // reads settings over gRPC straight from the DB) see the same value.
-    // Dashboard edits win afterwards — env only applies while the row is absent.
     for (const key of ENV_SEEDED_SETTINGS) {
       const envValue = process.env[key];
       if (!envValue) continue;
@@ -84,8 +102,11 @@ export class SettingsService implements OnModuleInit {
       this.logger.log(`Seeded ${seeded} default system settings`);
     }
 
-    // Clean up obsolete settings
-    const obsoleteKeys = ['MAX_BATCH_SIZE', 'MAX_BATCH_TOTAL_SIZE'];
+    const obsoleteKeys = [
+      'MAX_BATCH_SIZE',
+      'MAX_BATCH_TOTAL_SIZE',
+      'transfer_offline_grace_minutes',
+    ];
     const deleteRes = await this.prisma.systemSetting.deleteMany({
       where: { key: { in: obsoleteKeys } },
     });
@@ -94,50 +115,55 @@ export class SettingsService implements OnModuleInit {
     }
   }
 
-  /**
-   * GET /settings — Lấy tất cả cấu hình hệ thống
-   */
+  private normalizeSettingKey(key: string): string {
+    const trimmed = key.trim();
+    if (trimmed.toLowerCase() === 'transfer_offline_grace_minutes') {
+      return 'TRANSFER_OFFLINE_GRACE_MINUTES';
+    }
+    return trimmed;
+  }
+
   async findAll() {
     return this.prisma.systemSetting.findMany({
       orderBy: { key: 'asc' },
     });
   }
 
-  /**
-   * GET /settings/:key — Lấy 1 cấu hình
-   */
   async findByKey(key: string) {
-    return this.prisma.systemSetting.findUnique({ where: { key } });
+    return this.prisma.systemSetting.findUnique({
+      where: { key: this.normalizeSettingKey(key) },
+    });
   }
 
-  /**
-   * PUT /settings/:key — Cập nhật 1 cấu hình (upsert)
-   */
   async upsert(key: string, value: string) {
+    const canonicalKey = this.normalizeSettingKey(key);
+    const normalizedValue = validateAndNormalizeSetting(canonicalKey, value);
+
     const result = await this.prisma.systemSetting.upsert({
-      where: { key },
-      update: { value },
-      create: { key, value },
+      where: { key: canonicalKey },
+      update: { value: normalizedValue },
+      create: { key: canonicalKey, value: normalizedValue },
     });
 
-    this.logger.log(`Setting updated: "${key}" = "${value}"`);
+    this.logger.log(
+      `Setting updated: "${canonicalKey}" = "${normalizedValue}"`,
+    );
+    this.settingsCache.delete(canonicalKey);
+    this.settingsCache.delete(canonicalKey.toLowerCase());
 
-    // Invalidate cache on update
-    this.settingsCache.delete(key);
+    for (const listener of this.changeListeners) {
+      try {
+        await listener(canonicalKey, normalizedValue);
+      } catch (err) {
+        this.logger.warn(
+          `Setting change listener failed for "${canonicalKey}": ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     return result;
   }
 
-  /**
-   * Generic cached system setting accessor.
-   *
-   * Reads once from DB, caches for `cacheTtlMs` (default 30s).
-   * Use `parser` to convert the raw string value to the desired type.
-   *
-   * Example:
-   *   const ttl = await settingsService.getCachedSetting('DOWNLOAD_URL_TTL_SECONDS', 300, parseInt);
-   *   const enabled = await settingsService.getCachedSetting('FEATURE_FLAG', true, v => v !== 'false');
-   */
   async getCachedSetting<T>(
     key: string,
     defaultValue: T,
@@ -155,7 +181,6 @@ export class SettingsService implements OnModuleInit {
     let value: T;
     if (setting) {
       value = parser ? parser(setting.value) : (setting.value as unknown as T);
-      // If parser returns NaN or null/undefined, fall back to default
       if (
         value === null ||
         value === undefined ||
@@ -175,7 +200,6 @@ export class SettingsService implements OnModuleInit {
     return value;
   }
 
-  /** Invalidate a specific cached setting (e.g., after admin update). */
   invalidateCache(key: string): void {
     this.settingsCache.delete(key);
   }

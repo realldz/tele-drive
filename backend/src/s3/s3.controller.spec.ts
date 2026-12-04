@@ -22,11 +22,6 @@ describe('S3Controller', () => {
       s3Multipart as never,
       {} as never,
       {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
     );
 
     const res = {
@@ -56,10 +51,8 @@ describe('S3Controller', () => {
       }
     ).sendS3Error(res, err);
 
-  it('streams UploadPart on the signed URL even when legacy redirects are enabled', async () => {
-    const previous = process.env.ENABLE_S3_PUT_REDIRECT;
-    process.env.ENABLE_S3_PUT_REDIRECT = 'true';
-    const { controller, s3Multipart, res } = createController();
+  it('rejects binary UploadPart / PutObject reaching NestJS control plane directly', async () => {
+    const { controller, s3Service, res } = createController();
     const req = Object.assign(Readable.from(Buffer.from('part')), {
       s3UserId: 'user-1',
       query: { uploadId: 'upload-1', partNumber: '2' },
@@ -67,31 +60,19 @@ describe('S3Controller', () => {
       originalUrl: '/s3/bucket-a/key.bin?uploadId=upload-1&partNumber=2',
     });
 
-    try {
-      await controller.handlePut(
-        'bucket-a',
-        { key: 'key.bin' },
-        req as never,
-        res as never,
-      );
-    } finally {
-      if (previous === undefined) delete process.env.ENABLE_S3_PUT_REDIRECT;
-      else process.env.ENABLE_S3_PUT_REDIRECT = previous;
-    }
+    await controller.handlePut(
+      'bucket-a',
+      { key: 'key.bin' },
+      req as never,
+      res as never,
+    );
 
     expect(res.redirect).not.toHaveBeenCalled();
-    expect(s3Multipart.uploadPart).toHaveBeenCalledWith(
-      'upload-1',
-      2,
-      'user-1',
-      expect.anything(),
-      4,
+    expect(res.status).toHaveBeenCalledWith(500);
+    expect(s3Service.buildErrorXml).toHaveBeenCalledWith(
+      'InternalError',
+      expect.stringContaining('Transfer Nodes'),
     );
-    expect(res.setHeader).toHaveBeenCalledWith(
-      'ETag',
-      '"d41d8cd98f00b204e9800998ecf8427e"',
-    );
-    expect(res.status).toHaveBeenCalledWith(200);
   });
 
   it('maps retryable upstream errors to ServiceUnavailable', () => {

@@ -1,7 +1,14 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { fetchAdminLogFiles, getApiErrorMessage, readAdminLogs } from '@/lib/api';
+import { useSearchParams } from 'next/navigation';
+import {
+  fetchAdminLogFiles,
+  fetchTransferNodes,
+  getApiErrorMessage,
+  readAdminLogs,
+  type TransferNodeItem,
+} from '@/lib/api';
 import { ADMIN_LOGS_DEFAULT_LIMIT, ADMIN_LOGS_MAX_LIMIT } from '@/lib/constants';
 import type { AdminLogEntry, AdminLogFile } from '@/lib/types';
 
@@ -32,8 +39,11 @@ const DOCKER_NOISE_FILTERS = (): LogFilter[] => [
 
 type Translate = (key: string, vars?: Record<string, string | number>) => string;
 
-/** Admin log viewer state: file list, entry fetch, level/search/limit, and named filter presets. */
+/** Admin log viewer state: node source, file list, entry fetch, level/search/limit, and filter presets. */
 export function useAdminLogs(t: Translate) {
+  const searchParams = useSearchParams();
+  const [nodes, setNodes] = useState<TransferNodeItem[]>([]);
+  const [selectedNodeId, setSelectedNodeId] = useState(() => searchParams.get('nodeId') || '');
   const [files, setFiles] = useState<AdminLogFile[]>([]);
   const [selectedFile, setSelectedFile] = useState('');
   const [entries, setEntries] = useState<AdminLogEntry[]>([]);
@@ -47,27 +57,50 @@ export function useAdminLogs(t: Translate) {
   const [preset, setPreset] = useState<FilterPreset>('docker-noise');
   const [filters, setFilters] = useState<LogFilter[]>(DOCKER_NOISE_FILTERS);
 
+  const selectedNode = useMemo(
+    () => nodes.find((n) => n.id === selectedNodeId) || null,
+    [nodes, selectedNodeId],
+  );
+
   const selectedMeta = useMemo(
     () => files.find((file) => file.name === selectedFile) || null,
     [files, selectedFile],
   );
 
+  const loadNodes = useCallback(async () => {
+    try {
+      const list = await fetchTransferNodes({ skipRequestOverlay: true });
+      setNodes(list);
+    } catch {
+      // Non-fatal: Core logs remain accessible even if nodes list fails
+    }
+  }, []);
+
+  const selectNode = useCallback((nextNodeId: string) => {
+    setSelectedNodeId(nextNodeId);
+    setSelectedFile('');
+    setFiles([]);
+    setEntries([]);
+    setError(null);
+  }, []);
+
   const loadFiles = useCallback(async () => {
     setLoadingFiles(true);
     setError(null);
     try {
-      const result = await fetchAdminLogFiles();
+      const result = await fetchAdminLogFiles(selectedNodeId || undefined);
       setFiles(result);
       if (!selectedFile && result.length > 0) setSelectedFile(result[0].name);
       if (selectedFile && !result.some((file) => file.name === selectedFile)) {
         setSelectedFile(result[0]?.name || '');
       }
     } catch (err: unknown) {
+      setFiles([]);
       setError(getApiErrorMessage(err, t('admin.logsLoadError')));
     } finally {
       setLoadingFiles(false);
     }
-  }, [selectedFile, t]);
+  }, [selectedFile, selectedNodeId, t]);
 
   const loadEntries = useCallback(async () => {
     if (!selectedFile) {
@@ -79,6 +112,7 @@ export function useAdminLogs(t: Translate) {
     try {
       const result = await readAdminLogs({
         file: selectedFile,
+        nodeId: selectedNodeId || undefined,
         limit,
         level: level || undefined,
         search: search.trim() || undefined,
@@ -94,7 +128,7 @@ export function useAdminLogs(t: Translate) {
     } finally {
       setLoadingEntries(false);
     }
-  }, [selectedFile, limit, level, search, newestFirst, filters, t]);
+  }, [selectedFile, selectedNodeId, limit, level, search, newestFirst, filters, t]);
 
   const applyPreset = useCallback((nextPreset: FilterPreset) => {
     setPreset(nextPreset);
@@ -113,14 +147,16 @@ export function useAdminLogs(t: Translate) {
     setLimit(Math.min(ADMIN_LOGS_MAX_LIMIT, Math.max(1, raw)));
   }, []);
 
-  useEffect(() => { loadFiles(); }, [loadFiles]);
-  useEffect(() => { loadEntries(); }, [loadEntries]);
+  useEffect(() => { void loadNodes(); }, [loadNodes]);
+  useEffect(() => { void loadFiles(); }, [loadFiles]);
+  useEffect(() => { void loadEntries(); }, [loadEntries]);
 
   return {
+    nodes, selectedNodeId, selectNode, selectedNode,
     files, selectedFile, setSelectedFile, selectedMeta,
     entries, loadingFiles, loadingEntries, error,
     level, setLevel, search, setSearch, newestFirst, setNewestFirst,
     limit, clampLimit, preset, applyPreset, filters, setFilters,
-    loadFiles, loadEntries,
+    loadNodes, loadFiles, loadEntries,
   };
 }

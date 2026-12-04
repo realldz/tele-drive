@@ -15,28 +15,32 @@ import { AppLoggerModule } from './common/logger/logger.module';
 import { RequestLoggingInterceptor } from './common/interceptors/request-logging.interceptor';
 import { CoreAppModule } from './core-app.module';
 import { RedisModule } from './redis';
-import { QueueModule } from './queue';
 import { DownloadZipModule } from './download-zip/download-zip.module';
 import { S3Module } from './s3/s3.module';
 import { GrpcCoreModule } from './grpc/grpc-core.module';
 import { CacheModule } from './cache/cache.module';
 import { QuotaSyncService } from './common/quota-sync.service';
 import { StaleUploadCleanupService } from './common/stale-upload-cleanup.service';
+import { TransferNodeModule } from './transfer-node/transfer-node.module';
 
 @Module({
   imports: [
     AppLoggerModule,
-    GrpcCoreModule,
-    CacheModule,
     ConfigModule.forRoot({ isGlobal: true }),
     ScheduleModule.forRoot(),
     ThrottlerModule.forRoot([{ ttl: 60000, limit: 60 }]),
     RedisModule,
-    QueueModule,
+    CacheModule,
+    PrismaModule,
+    CryptoModule,
+    TransferNodeModule,
+    GrpcCoreModule,
     TelegrafModule.forRootAsync({
       imports: [ConfigModule],
       useFactory: (configService: ConfigService) => ({
-        token: configService.get<string>('TELEGRAM_BOT_TOKEN') || '',
+        token:
+          configService.get<string>('TELEGRAM_BOT_TOKEN') ||
+          '000000:control-plane-placeholder',
         launchOptions: false,
         options: {
           telegram: {
@@ -49,8 +53,6 @@ import { StaleUploadCleanupService } from './common/stale-upload-cleanup.service
       inject: [ConfigService],
     }),
     TelegramModule,
-    PrismaModule,
-    CryptoModule,
     BandwidthModule,
     S3Module,
     CoreAppModule,
@@ -72,12 +74,6 @@ import { StaleUploadCleanupService } from './common/stale-upload-cleanup.service
       useClass: RequestLoggingInterceptor,
     },
     QuotaSyncService,
-    // Stale-upload cleanup (every 6h) lives on the control plane: it mutates
-    // Postgres (rollback reserved quota, mark upload_timeout) and publishes
-    // Telegram delete events — all control-plane concerns. It was previously only
-    // registered in TransferServerModule, but that NestJS entrypoint is no longer
-    // run (the Go service is the data plane), so the cron stopped firing. Its deps
-    // (Prisma, Cache, FileLifecycleService via CoreAppModule) are all live here.
     StaleUploadCleanupService,
   ],
 })

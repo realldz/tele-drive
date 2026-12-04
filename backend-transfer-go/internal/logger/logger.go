@@ -9,6 +9,8 @@ import (
 	"os"
 	"runtime"
 	"strings"
+
+	"github.com/realldz/tele-drive/backend-transfer-go/internal/logquery"
 )
 
 type WinstonLogEntry struct {
@@ -22,14 +24,17 @@ type WinstonLogEntry struct {
 
 type WinstonHandler struct {
 	writer io.Writer
-	level  slog.Level
+	level  slog.Leveler
 	attrs  []slog.Attr
 	groups []string
 }
 
 var _ slog.Handler = (*WinstonHandler)(nil)
 
-func NewWinstonHandler(w io.Writer, level slog.Level) *WinstonHandler {
+func NewWinstonHandler(w io.Writer, level slog.Leveler) *WinstonHandler {
+	if level == nil {
+		level = slog.LevelInfo
+	}
 	return &WinstonHandler{
 		writer: w,
 		level:  level,
@@ -37,7 +42,7 @@ func NewWinstonHandler(w io.Writer, level slog.Level) *WinstonHandler {
 }
 
 func (h *WinstonHandler) Enabled(_ context.Context, level slog.Level) bool {
-	return level >= h.level
+	return level >= h.level.Level()
 }
 
 func (h *WinstonHandler) Handle(_ context.Context, r slog.Record) error {
@@ -47,7 +52,6 @@ func (h *WinstonHandler) Handle(_ context.Context, r slog.Record) error {
 		Message:   r.Message,
 	}
 
-	// Add source location if available
 	if r.PC != 0 {
 		fn := runtime.FuncForPC(r.PC)
 		if fn != nil {
@@ -59,18 +63,15 @@ func (h *WinstonHandler) Handle(_ context.Context, r slog.Record) error {
 		}
 	}
 
-	// Apply contextual attributes from WithAttrs
 	for _, a := range h.attrs {
 		h.applyAttr(&entry, a)
 	}
 
-	// Extract context, stack, and other custom attributes from record
 	r.Attrs(func(a slog.Attr) bool {
 		h.applyAttr(&entry, a)
 		return true
 	})
 
-	// Format as JSON and write with newline
 	data, err := json.Marshal(entry)
 	if err != nil {
 		return err
@@ -86,7 +87,7 @@ func (h *WinstonHandler) applyAttr(entry *WinstonLogEntry, a slog.Attr) {
 	case "stack":
 		entry.Stack = a.Value.String()
 	case "error":
-		if err, ok := a.Value.Any().(error); ok {
+		if err, ok := a.Value.Any().(error); ok && err != nil {
 			entry.Message = entry.Message + ": " + err.Error()
 		} else {
 			entry.Message = entry.Message + ": " + a.Value.String()
@@ -120,17 +121,29 @@ func (h *WinstonHandler) WithGroup(name string) slog.Handler {
 }
 
 func mapLevel(l slog.Level) string {
-	switch l {
-	case slog.LevelDebug:
+	switch {
+	case l < slog.LevelInfo:
 		return "debug"
-	case slog.LevelInfo:
+	case l < slog.LevelWarn:
 		return "info"
-	case slog.LevelWarn:
+	case l < slog.LevelError:
 		return "warn"
-	case slog.LevelError:
-		return "error"
 	default:
-		return "info"
+		return "error"
+	}
+}
+
+// ParseLevel converts a string level ("debug", "info", "warn", "error") into slog.Level.
+func ParseLevel(logLevelStr string) slog.Level {
+	switch strings.ToLower(strings.TrimSpace(logLevelStr)) {
+	case "debug":
+		return slog.LevelDebug
+	case "warn", "warning":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelInfo
 	}
 }
 
@@ -178,51 +191,45 @@ func (m *MultiHandler) WithGroup(name string) slog.Handler {
 	return NewMultiHandler(handlers...)
 }
 
-// InitLogger initializes the global slog Logger
+// InitLogger initializes the global slog Logger.
 func InitLogger(logDir, logLevelStr string) (*slog.Logger, io.Closer, error) {
-	level := slog.LevelInfo
-	switch strings.ToLower(logLevelStr) {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn", "warning":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	}
+	l, _, _, closer, err := InitLoggerWithControls(logDir, logLevelStr)
+	return l, closer, err
+}
 
-	// Create daily rotate writers
+// InitLoggerWithControls initializes the slog Logger along with a hot-reloadable
+// slog.LevelVar and an AlertSlogHandler for streaming critical error alerts to Core.
+func InitLoggerWithControls(logDir, logLevelStr string) (*slog.Logger, *slog.LevelVar, *logquery.AlertSlogHandler, io.Closer, error) {
+	levelVar := &slog.LevelVar{}
+	levelVar.Set(ParseLevel(logLevelStr))
+
 	combinedWriter, err := NewDailyRotateWriter(logDir, "combined")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	errorWriter, err := NewDailyRotateWriter(logDir, "error")
 	if err != nil {
 		combinedWriter.Close()
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
-	// Set up handlers
-	handlerOpts := &slog.HandlerOptions{
-		Level:     level,
+	consoleHandler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level:     levelVar,
 		AddSource: true,
-	}
-
-	consoleHandler := slog.NewTextHandler(os.Stdout, handlerOpts)
-
-	combinedFileHandler := NewWinstonHandler(combinedWriter, level)
+	})
+	combinedFileHandler := NewWinstonHandler(combinedWriter, levelVar)
 	errorFileHandler := NewWinstonHandler(errorWriter, slog.LevelError)
 
 	multiHandler := NewMultiHandler(consoleHandler, combinedFileHandler, errorFileHandler)
-	logger := slog.New(multiHandler)
-
+	alertHandler := logquery.NewAlertSlogHandler(multiHandler, logquery.DefaultAlertBufferSize, nil)
+	logger := slog.New(alertHandler)
 	slog.SetDefault(logger)
 
 	closer := &multiCloser{
 		closers: []io.Closer{combinedWriter, errorWriter},
 	}
-
-	return logger, closer, nil
+	return logger, levelVar, alertHandler, closer, nil
 }
 
 type multiCloser struct {

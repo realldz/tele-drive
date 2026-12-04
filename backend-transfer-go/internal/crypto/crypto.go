@@ -14,10 +14,14 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 )
 
+var ErrMasterSecretUnset = errors.New("MASTER_SECRET is not configured yet")
+
 type CryptoEngine struct {
+	mu           sync.RWMutex
 	masterSecret []byte
 }
 
@@ -44,6 +48,45 @@ func NewCryptoEngine(masterSecret string) (*CryptoEngine, error) {
 	}, nil
 }
 
+// NewDynamicCryptoEngine creates a CryptoEngine that may start unconfigured (empty secret)
+// on standalone Transfer Nodes before the initial ConfigSnapshot arrives from Core.
+func NewDynamicCryptoEngine(initialSecret string) (*CryptoEngine, error) {
+	if initialSecret == "" {
+		return &CryptoEngine{}, nil
+	}
+	return NewCryptoEngine(initialSecret)
+}
+
+// SetMasterSecret atomically updates the 32-byte AES-256 master secret at runtime.
+func (e *CryptoEngine) SetMasterSecret(masterSecret string) error {
+	if len(masterSecret) != 32 {
+		return errors.New("MASTER_SECRET must be exactly 32 bytes long for AES-256")
+	}
+	e.mu.Lock()
+	e.masterSecret = []byte(masterSecret)
+	e.mu.Unlock()
+	return nil
+}
+
+// HasSecret reports whether a 32-byte master secret is currently configured.
+func (e *CryptoEngine) HasSecret() bool {
+	e.mu.RLock()
+	ok := len(e.masterSecret) == 32
+	e.mu.RUnlock()
+	return ok
+}
+
+func (e *CryptoEngine) getSecret() ([]byte, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if len(e.masterSecret) != 32 {
+		return nil, ErrMasterSecretUnset
+	}
+	cp := make([]byte, 32)
+	copy(cp, e.masterSecret)
+	return cp, nil
+}
+
 // GenerateFileKey generates a random 32-byte key (DEK)
 func (e *CryptoEngine) GenerateFileKey() ([]byte, error) {
 	key := make([]byte, 32)
@@ -63,14 +106,17 @@ func (e *CryptoEngine) GenerateIv() ([]byte, error) {
 }
 
 // EncryptKey encrypts the DEK with the MASTER_SECRET using AES-256-CTR
-// Must match the NestJS CryptoService.encryptKey for backward compatibility
 func (e *CryptoEngine) EncryptKey(dek []byte) (string, error) {
+	secret, err := e.getSecret()
+	if err != nil {
+		return "", err
+	}
 	iv, err := e.GenerateIv()
 	if err != nil {
 		return "", err
 	}
 
-	block, err := aes.NewCipher(e.masterSecret)
+	block, err := aes.NewCipher(secret)
 	if err != nil {
 		return "", err
 	}
@@ -83,8 +129,11 @@ func (e *CryptoEngine) EncryptKey(dek []byte) (string, error) {
 }
 
 // DecryptKey decrypts the DEK using the MASTER_SECRET and AES-256-CTR
-// Must match the NestJS CryptoService.decryptKey for backward compatibility
 func (e *CryptoEngine) DecryptKey(encryptedKey string) ([]byte, error) {
+	secret, err := e.getSecret()
+	if err != nil {
+		return nil, err
+	}
 	parts := strings.Split(encryptedKey, ":")
 	if len(parts) != 2 {
 		return nil, errors.New("invalid encrypted key format")
@@ -100,7 +149,7 @@ func (e *CryptoEngine) DecryptKey(encryptedKey string) ([]byte, error) {
 		return nil, err
 	}
 
-	block, err := aes.NewCipher(e.masterSecret)
+	block, err := aes.NewCipher(secret)
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +171,6 @@ func (e *CryptoEngine) DecryptStreamWithOffset(r io.Reader, dek, iv []byte, byte
 	blockIndex := byteOffset / 16
 	bytesToDrop := int(byteOffset % 16)
 
-	// Increment the 16-byte IV by blockIndex (Big-Endian integer addition)
 	newIv := make([]byte, len(iv))
 	copy(newIv, iv)
 
@@ -135,7 +183,6 @@ func (e *CryptoEngine) DecryptStreamWithOffset(r io.Reader, dek, iv []byte, byte
 
 	stream := cipher.NewCTR(block, newIv)
 
-	// Advance keystream to align with the offset within the block
 	if bytesToDrop > 0 {
 		dummy := make([]byte, bytesToDrop)
 		stream.XORKeyStream(dummy, dummy)
@@ -155,10 +202,14 @@ func (e *CryptoEngine) EncryptStream(r io.Reader, dek, iv []byte) (io.Reader, er
 	return &cipher.StreamReader{S: stream, R: r}, nil
 }
 
-func (e *CryptoEngine) hmacSign(data string) string {
-	mac := hmac.New(sha256.New, e.masterSecret)
+func (e *CryptoEngine) hmacSign(data string) (string, error) {
+	secret, err := e.getSecret()
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, secret)
 	mac.Write([]byte(data))
-	return hex.EncodeToString(mac.Sum(nil))
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 // CreateSignedToken generates a base64url-encoded signed download token
@@ -166,10 +217,7 @@ func (e *CryptoEngine) CreateSignedToken(fileID string, tokenType string, ttlSec
 	return e.CreateSignedTokenWithExp(fileID, tokenType, time.Now().Unix()+ttlSeconds, userID)
 }
 
-// CreateSignedTokenWithExp generates a signed download token with an explicit
-// absolute expiry. Handlers quantize exp into CDN_CACHE_WINDOW_SECONDS buckets
-// (P1) so repeated mints inside one window share the token string - a stable
-// CDN cache key per URL.
+// CreateSignedTokenWithExp generates a signed download token with an explicit absolute expiry.
 func (e *CryptoEngine) CreateSignedTokenWithExp(fileID string, tokenType string, exp int64, userID string) (string, error) {
 	var sigStr string
 	if userID != "" {
@@ -178,7 +226,10 @@ func (e *CryptoEngine) CreateSignedTokenWithExp(fileID string, tokenType string,
 		sigStr = fmt.Sprintf("%s:%d:%s", fileID, exp, tokenType)
 	}
 
-	sig := e.hmacSign(sigStr)
+	sig, err := e.hmacSign(sigStr)
+	if err != nil {
+		return "", err
+	}
 
 	payload := SignedTokenPayload{
 		FID: fileID,
@@ -222,7 +273,10 @@ func (e *CryptoEngine) VerifySignedToken(token string) (*SignedTokenPayload, err
 		sigStr = fmt.Sprintf("%s:%d:%s", payload.FID, payload.Exp, payload.T)
 	}
 
-	expectedSig := e.hmacSign(sigStr)
+	expectedSig, err := e.hmacSign(sigStr)
+	if err != nil {
+		return nil, err
+	}
 
 	sigBytes, err := hex.DecodeString(payload.Sig)
 	if err != nil {
@@ -245,7 +299,10 @@ func (e *CryptoEngine) VerifySignedToken(token string) (*SignedTokenPayload, err
 func (e *CryptoEngine) CreateStreamCookieToken(subject string, ttlSeconds int64) (string, error) {
 	exp := time.Now().Unix() + ttlSeconds
 	sigStr := fmt.Sprintf("stream:%s:%d", subject, exp)
-	sig := e.hmacSign(sigStr)
+	sig, err := e.hmacSign(sigStr)
+	if err != nil {
+		return "", err
+	}
 
 	payload := StreamCookiePayload{
 		Sub: subject,
@@ -281,7 +338,10 @@ func (e *CryptoEngine) VerifyStreamCookieToken(token string) (*StreamCookiePaylo
 	}
 
 	sigStr := fmt.Sprintf("stream:%s:%d", payload.Sub, payload.Exp)
-	expectedSig := e.hmacSign(sigStr)
+	expectedSig, err := e.hmacSign(sigStr)
+	if err != nil {
+		return nil, err
+	}
 
 	sigBytes, err := hex.DecodeString(payload.Sig)
 	if err != nil {

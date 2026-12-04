@@ -1,123 +1,103 @@
 import {
   Controller,
-  Get,
-  Post,
   Delete,
-  Req,
-  UseGuards,
-  Inject,
+  Get,
   Logger,
+  Post,
+  UseGuards,
 } from '@nestjs/common';
-import type { Request } from 'express';
 import { AdminGuard } from '../auth/admin.guard';
 import { PrismaService } from '../prisma/prisma.service';
-import { TEMP_STORAGE } from '../common/temp-storage';
-import type { TempStorage } from '../common/temp-storage';
-import { InjectQueue } from '@nestjs/bullmq';
-import { Queue } from 'bullmq';
-import { HttpService } from '@nestjs/axios';
-import * as fs from 'fs';
-import * as path from 'path';
+import { TransferNodeService } from '../transfer-node';
+
+function sumZipJobPartBytes(
+  jobs: Array<{ zipParts: unknown; totalSize: bigint }>,
+): bigint {
+  let total = 0n;
+  for (const job of jobs) {
+    let partsSum = 0n;
+    if (Array.isArray(job.zipParts)) {
+      for (const part of job.zipParts) {
+        if (part && typeof part === 'object') {
+          const sizeVal = (part as { size?: unknown }).size;
+          if (
+            typeof sizeVal === 'number' &&
+            Number.isFinite(sizeVal) &&
+            sizeVal > 0
+          ) {
+            partsSum += BigInt(Math.floor(sizeVal));
+          } else if (typeof sizeVal === 'string' && /^\d+$/.test(sizeVal)) {
+            partsSum += BigInt(sizeVal);
+          }
+        }
+      }
+    }
+    total += partsSum > 0n ? partsSum : job.totalSize > 0n ? job.totalSize : 0n;
+  }
+  return total;
+}
 
 @UseGuards(AdminGuard)
 @Controller('admin')
 export class AdminSystemController {
   private readonly logger = new Logger(AdminSystemController.name);
-  private readonly zipBaseDir: string;
+
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(TEMP_STORAGE) private readonly tempStorage: TempStorage,
-    @InjectQueue('upload-dispatch') private readonly uploadQueue: Queue,
-    private readonly httpService: HttpService,
-  ) {
-    this.zipBaseDir = path.join(
-      process.env.UPLOAD_BUFFER_DIR || './.upload-buffer',
-      'zip',
-    );
-  }
-
-  private async getDirSize(dirPath: string): Promise<bigint> {
-    let size = 0n;
-    try {
-      const entries = await fs.promises.readdir(dirPath, {
-        withFileTypes: true,
-      });
-      for (const entry of entries) {
-        const fullPath = path.join(dirPath, entry.name);
-        if (entry.isDirectory()) {
-          size += await this.getDirSize(fullPath);
-        } else if (entry.isFile()) {
-          const stats = await fs.promises.stat(fullPath);
-          size += BigInt(stats.size);
-        }
-      }
-    } catch {
-      // Ignore errors if dir doesn't exist
-    }
-    return size;
-  }
+    private readonly transferNodeService: TransferNodeService,
+  ) {}
 
   @Get('system-stats')
-  async getSystemStats(@Req() req: Request) {
+  async getSystemStats() {
     const [
       bufferedCount,
       failedCount,
+      retriableFailedCount,
       bufferedFiles,
-      zipActiveCount,
-      zipReadyCount,
+      zipTrackedJobs,
       zipFailedCount,
+      transfer,
     ] = await Promise.all([
-      this.prisma.fileRecord.count({ where: { status: 'buffered' } }),
-      this.prisma.fileRecord.count({ where: { status: 'buffer_failed' } }),
+      this.prisma.fileRecord.count({
+        where: { status: 'buffered', deletedAt: null },
+      }),
+      this.prisma.fileRecord.count({
+        where: { status: 'buffer_failed', deletedAt: null },
+      }),
+      this.prisma.fileRecord.count({
+        where: {
+          status: 'buffer_failed',
+          bufferNodeId: { not: null },
+          deletedAt: null,
+        },
+      }),
       this.prisma.fileRecord.findMany({
-        where: { status: 'buffered' },
+        where: { status: 'buffered', deletedAt: null },
         orderBy: { createdAt: 'asc' },
         take: 1,
         select: { createdAt: true },
       }),
-      this.prisma.downloadJob.count({
-        where: { status: { in: ['collecting', 'zipping', 'splitting'] } },
+      this.prisma.downloadJob.findMany({
+        where: {
+          status: {
+            in: ['pending', 'collecting', 'zipping', 'splitting', 'ready'],
+          },
+        },
+        select: { status: true, zipParts: true, totalSize: true },
       }),
-      this.prisma.downloadJob.count({ where: { status: 'ready' } }),
       this.prisma.downloadJob.count({ where: { status: 'failed' } }),
+      this.transferNodeService.getClusterSummary(),
     ]);
 
-    const tempStorageUsed = await this.tempStorage.getUsedBytes();
-    const zipTempStorageUsed = await this.getDirSize(this.zipBaseDir);
     const oldestAge = bufferedFiles[0]
       ? Date.now() - bufferedFiles[0].createdAt.getTime()
       : 0;
+    const zipReadyCount = zipTrackedJobs.filter(
+      (j) => j.status === 'ready',
+    ).length;
+    const zipActiveCount = zipTrackedJobs.length - zipReadyCount;
+    const zipStorageBytes = sumZipJobPartBytes(zipTrackedJobs);
 
-    let jobCounts: Record<string, number> = {};
-    try {
-      jobCounts = await this.uploadQueue.getJobCounts(
-        'waiting',
-        'active',
-        'delayed',
-        'failed',
-      );
-    } catch (err) {
-      this.logger.warn('Failed to get BullMQ job counts, returning empty', err);
-    }
-
-    // Fetch Go transfer service stats — forward the admin's JWT so the Go
-    // service's auth middleware accepts the request (shared JWT_SECRET).
-    let goStats: Record<string, unknown> | null = null;
-    try {
-      const authHeader = req.headers.authorization;
-      const goRes = await this.httpService.axiosRef.get(
-        'http://backend-transfer:3001/v1/transfer/stats',
-        {
-          timeout: 5000,
-          headers: authHeader ? { Authorization: authHeader } : undefined,
-        },
-      );
-      goStats = goRes.data;
-    } catch {
-      this.logger.warn('Failed to fetch Go transfer service stats');
-    }
-
-    // NestJS process metrics
     const memUsage = process.memoryUsage();
     const nestjsStats = {
       uptime: Math.floor(process.uptime()),
@@ -130,97 +110,57 @@ export class AdminSystemController {
       buffer: {
         bufferedCount,
         failedCount,
-        tempStorageUsedBytes: tempStorageUsed.toString(),
+        retriableFailedCount,
+        tempStorageUsedBytes: String(transfer.aggregate.totalBufferUsedBytes),
         oldestBufferedAgeMs: oldestAge,
-        queue: jobCounts,
       },
       zip: {
         activeCount: zipActiveCount,
         readyCount: zipReadyCount,
         failedCount: zipFailedCount,
-        tempStorageUsedBytes: zipTempStorageUsed.toString(),
+        tempStorageUsedBytes: zipStorageBytes.toString(),
       },
-      go: goStats,
+      transfer,
       nestjs: nestjsStats,
     };
   }
 
   @Post('buffer-retry')
   async retryFailedBuffers() {
-    const failedFiles = await this.prisma.fileRecord.findMany({
-      where: { status: 'buffer_failed' },
-    });
-
-    if (failedFiles.length === 0) {
-      return { retriedCount: 0 };
-    }
-
-    const failedFileIds = failedFiles.map((f) => f.id);
-
-    await this.prisma.fileRecord.updateMany({
-      where: { id: { in: failedFileIds } },
-      data: { status: 'buffered', bufferRetries: 0 },
-    });
+    const [{ nodes }, unrecoverableCount] = await Promise.all([
+      this.transferNodeService.getClusterSummary(),
+      this.prisma.fileRecord.count({
+        where: {
+          status: 'buffer_failed',
+          bufferNodeId: null,
+          deletedAt: null,
+        },
+      }),
+    ]);
 
     let retriedCount = 0;
+    let skippedOfflineNodesCount = 0;
 
-    for (const file of failedFiles) {
-      if (!file.isChunked) {
-        if (file.tempStorageKey) {
-          await this.uploadQueue
-            .add(
-              'dispatch-file',
-              {
-                type: 'file',
-                recordId: file.id,
-                tempStorageKey: file.tempStorageKey,
-                userId: file.userId,
-              },
-              {
-                jobId: `file-${file.id}`,
-                attempts: 3,
-                backoff: { type: 'exponential', delay: 5000 },
-                removeOnComplete: true,
-                removeOnFail: 100,
-              },
-            )
-            .catch(() => {});
-          retriedCount++;
-        }
-      } else {
-        const chunks = await this.prisma.fileChunk.findMany({
-          where: { fileId: file.id, status: 'buffered' },
-        });
-
-        for (const chunk of chunks) {
-          if (chunk.tempStorageKey) {
-            await this.uploadQueue
-              .add(
-                'dispatch-chunk',
-                {
-                  type: 'chunk',
-                  chunkId: chunk.id,
-                  fileRecordId: file.id,
-                  chunkIndex: chunk.chunkIndex,
-                  tempStorageKey: chunk.tempStorageKey,
-                  userId: file.userId,
-                },
-                {
-                  jobId: `chunk-${chunk.id}`,
-                  attempts: 3,
-                  backoff: { type: 'exponential', delay: 5000 },
-                  removeOnComplete: true,
-                  removeOnFail: 100,
-                },
-              )
-              .catch(() => {});
-            retriedCount++;
-          }
-        }
+    for (const node of nodes) {
+      if (node.bufferedFilesCount === 0) continue;
+      if (node.runtimeState === 'OFFLINE') {
+        skippedOfflineNodesCount++;
+        continue;
+      }
+      try {
+        const res = await this.transferNodeService.retryNodeBuffers(node.id);
+        retriedCount += res.retriedCount;
+      } catch (err) {
+        this.logger.warn(
+          `Failed retrying buffers on node "${node.name}" (${node.id}): ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
 
-    return { retriedCount };
+    this.logger.log(
+      `Admin cluster buffer retry dispatched: totalRetriedFiles=${retriedCount}, skippedOfflineNodes=${skippedOfflineNodesCount}, unrecoverable=${unrecoverableCount}`,
+    );
+    return { retriedCount, skippedOfflineNodesCount, unrecoverableCount };
   }
 
   @Delete('zip-failed-jobs')
@@ -228,6 +168,7 @@ export class AdminSystemController {
     const result = await this.prisma.downloadJob.deleteMany({
       where: { status: 'failed' },
     });
+    this.logger.log(`Cleared ${result.count} failed ZIP job(s)`);
     return { deletedCount: result.count };
   }
 }

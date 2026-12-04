@@ -20,14 +20,13 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # ─── Redis ──────────────────────────────────────────────────────────
+  # ─── Redis (Control-Plane Only) ─────────────────────────────────────
   redis:
     image: redis:7-alpine
     command: redis-server --requirepass ${REDIS_PASSWORD} --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
-    # No host port: Redis holds auth tokens, quota, and the upload outstanding
-    # counter — never expose it to the host/LAN. Containers reach it over the
-    # Docker bridge at redis:6379. Debug from host via:
-    #   docker compose exec redis redis-cli -a "$REDIS_PASSWORD"
+    # No host port: Redis holds auth tokens, central bot rate-limit leases, and
+    # quota state — never expose it to the host/LAN. Only backend-core connects
+    # to Redis at redis:6379; backend-transfer uses stateless tokens + gRPC.
     volumes:
       - redis-data:/data
     healthcheck:
@@ -71,8 +70,7 @@ services:
       - SSL_CERT_FILE=${SSL_CERT_FILE:-cert.pem}
       - SSL_KEY_FILE=${SSL_KEY_FILE:-key.pem}
     healthcheck:
-      # :8088 is the internal Telegram proxy backend uses as TELEGRAM_API_ROOT.
-      # Backend reaches Telegram only through this port, so gate readiness on it.
+      # :8088 is the internal Telegram fast-path proxy used by backend-transfer.
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8088"]
       interval: 10s
       timeout: 5s
@@ -80,7 +78,7 @@ services:
       start_period: 10s
     restart: unless-stopped
 
-  # ─── Backend Core API (NestJS) ─────────────────────────────────────
+  # ─── Backend Core API (NestJS Control Plane) ───────────────────────
   backend-core:
     build: ./backend
     env_file:
@@ -91,40 +89,11 @@ services:
       DATABASE_URL: postgresql://tele_drive:tele_drive@postgres:5432/tele_drive
       TELEGRAM_API_ROOT: http://nginx:8088
       REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
-      UPLOAD_BUFFER_DIR: /data/upload-buffer
-      IS_TRANSFER_SERVICE: "false"
-      # Data-plane ownership: Go transfer service owns heavy I/O (upload dispatch + ZIP assembly).
-      # NestJS disables its BullMQ workers and hands off via gRPC / Redis events.
-      UPLOAD_DISPATCH_OWNER: "go"
-      ZIP_OWNER: "go"
-      # Go owns ALL binary ingestion (encrypt + Telegram upload). NestJS only does
-      # metadata/quota and disables every in-process direct-upload path.
-      UPLOAD_IO_OWNER: "go"
-      # Go owns the S3 data plane (GetObject/PutObject/HeadObject). nginx routes
-      # these ops straight to the Go transfer service (no 307 redirect). NestJS
-      # keeps only the control plane (bucket ops, multipart orchestration, copy,
-      # delete, ListParts). Set to "nest" to instantly roll back to the legacy
-      # 307/direct path (also revert nginx routing).
-      S3_DATA_PLANE_OWNER: "go"
-      # Go owns bandwidth enforcement (user/guest daily + per-file quota) via its
-      # QuotaResolver on the download/stream/S3 data plane. The NestJS
-      # BandwidthInterceptor short-circuits to pass-through on every route it
-      # decorates. Set to "nest" to restore in-process enforcement (legacy path).
-      BANDWIDTH_OWNER: "go"
-      GO_TRANSFER_GRPC_URL: dns:///backend-transfer:50051
-      GRPC_PORT: "50051"
-      # Bidirectional gRPC mTLS. This service presents the backend-core leaf cert
-      # (SAN backend-core, matched by the Go client's dns:/// authority) and both
-      # peers verify each other against the shared internal CA. Generate certs
-      # with scripts/gen-grpc-certs.sh; certs are git-ignored and mounted read-only.
-      GRPC_TLS_CERT: /certs/grpc/backend-core.crt
-      GRPC_TLS_KEY: /certs/grpc/backend-core.key
-      GRPC_TLS_CA: /certs/grpc/ca.crt
+      LOCAL_NODE_BOOTSTRAP_TOKEN: ${LOCAL_NODE_BOOTSTRAP_TOKEN:-tele-drive-local-node-token}
+      APP_DOMAIN: ${APP_DOMAIN:-}
       S3_DOMAIN: ${S3_DOMAIN:-s3.example.com}
     volumes:
       - ./backend/.logs:/app/.logs
-      - upload-buffer:/data/upload-buffer
-      - ./certs/grpc:/certs/grpc:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -140,49 +109,27 @@ services:
     restart: unless-stopped
     command: ["sh", "-c", "npx prisma db push --skip-generate && node dist/main-core.js"]
 
-  # ─── Backend Transfer API (Go) ─────────────────────────────────
+  # ─── Backend Transfer Node (Go Data Plane) ─────────────────────────
+  # Connects outbound over WebSocket-gRPC (`CORE_TUNNEL_URL`) using the shared
+  # `LOCAL_NODE_BOOTSTRAP_TOKEN` and pulls all secrets, Telegram bot pool, and
+  # runtime config dynamically from backend-core — no Redis or backend/.env needed.
   backend-transfer:
     build: ./backend-transfer-go
-    env_file:
-      - ./backend/.env
     environment:
       PORT: 3001
-      # This service is the data plane: it owns upload dispatch + ZIP assembly
-      # (see UPLOAD_DISPATCH_OWNER / ZIP_OWNER on backend-core).
+      CORE_TUNNEL_URL: ws://backend-core:3001/v1/internal/node-tunnel
+      NODE_TOKEN: ${LOCAL_NODE_BOOTSTRAP_TOKEN:-tele-drive-local-node-token}
       TELEGRAM_API_ROOT: http://nginx:8088
-      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379
       UPLOAD_BUFFER_DIR: /data/upload-buffer
-      # Files at or below this size are buffered to disk (enables retry +
-      # concurrency); larger files stream straight to Telegram (no RAM/disk).
-      # Keep in sync with NestJS MAX_BUFFER_FILE_SIZE.
       MAX_BUFFER_FILE_SIZE: ${MAX_BUFFER_FILE_SIZE:-52428800}
-      NESTJS_GRPC_URL: dns:///backend-core:50051
-      GRPC_PORT: "50051"
-      # Bidirectional gRPC mTLS. This service presents the backend-transfer leaf
-      # cert (SAN backend-transfer, matched by the NestJS client's dns:/// authority)
-      # and both peers verify each other against the shared internal CA. Certs are
-      # git-ignored and mounted read-only; generate with scripts/gen-grpc-certs.sh.
-      GRPC_TLS_CERT: /certs/grpc/backend-transfer.crt
-      GRPC_TLS_KEY: /certs/grpc/backend-transfer.key
-      GRPC_TLS_CA: /certs/grpc/ca.crt
-      # Host filter for the S3 data-plane routes (GET/PUT/HEAD object). Requests
-      # are only treated as S3 API calls when Host matches this domain.
       S3_DOMAIN: ${S3_DOMAIN:-s3.example.com}
+      LOG_DIR: /app/.logs
     volumes:
-      - ./backend/.logs:/app/.logs
+      - ./backend/.logs/transfer:/app/.logs
       - upload-buffer:/data/upload-buffer
-      - ./certs/grpc:/certs/grpc:ro
     depends_on:
       telegram-bot-api:
         condition: service_started
-      redis:
-        condition: service_healthy
-      # started (not healthy): backend-core only becomes healthy after its
-      # onModuleInit getMe() succeeds via nginx:8088 — but nginx depends on
-      # backend-transfer being up, which would depend on core being healthy.
-      # That 3-way cycle deadlocks boot. Go retries the gRPC link to NestJS
-      # (30 attempts) and fetches all metadata over gRPC, so it is safe to
-      # start before core is fully initialized.
       backend-core:
         condition: service_started
     healthcheck:
@@ -193,9 +140,6 @@ services:
     restart: unless-stopped
 
   # ─── Frontend (Next.js) ────────────────────────────────────────────
-  # Only NEXT_PUBLIC_API_URL is baked at build time. The data-plane transfer
-  # origin + S3 domain are fetched at runtime by the browser from backend-core
-  # (GET /api/v1/client-config <- PUBLIC_TRANSFER_URL / S3_DOMAIN).
   frontend:
     build:
       context: ./frontend
@@ -205,12 +149,11 @@ services:
 
   # ─── Optional: Cloudflare Tunnel ───────────────────────────────────
   # Usage: docker compose --profile tunnel up -d
-  # Configure tunnel in Cloudflare Zero Trust dashboard to route to http://nginx:80
   cloudflared:
     image: cloudflare/cloudflared:latest
     command: tunnel run
     environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
     depends_on:
       - nginx
     restart: unless-stopped

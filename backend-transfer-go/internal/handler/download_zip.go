@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,21 +10,32 @@ import (
 	"github.com/labstack/echo/v4"
 )
 
-// zipStreamActivePrefix mirrors ZIP_STREAM_ACTIVE_PREFIX in the NestJS
-// download-zip service. Go INCRs this on part-stream start and DECRs on end so
-// the NestJS cleanup cron can avoid deleting parts mid-download. A TTL bounds
-// any leak if a DECR is ever missed (e.g. process crash mid-stream).
-const zipStreamActivePrefix = "zip:stream:active:"
+func (h *FileHandler) incActiveZipStream(jobID string) {
+	h.zipMu.Lock()
+	h.activeZipStreams[jobID]++
+	h.zipMu.Unlock()
+}
 
-// zipStreamActiveTTL caps how long a single part stream can hold the active
-// flag. Longer than any realistic part download, short enough that a missed
-// DECR self-heals well before the next cleanup window.
-const zipStreamActiveTTL = 2 * time.Hour
+func (h *FileHandler) decActiveZipStream(jobID string) {
+	h.zipMu.Lock()
+	next := h.activeZipStreams[jobID] - 1
+	if next <= 0 {
+		delete(h.activeZipStreams, jobID)
+	} else {
+		h.activeZipStreams[jobID] = next
+	}
+	h.zipMu.Unlock()
+}
 
-// ServeZipPart streams a single assembled ZIP part to the client. ZIP assembly
-// and serving are Go-owned; the job's serve metadata (status, expiry, parts)
-// lives in NestJS, fetched over gRPC. The active-stream counter in Redis tells
-// the NestJS cleanup cron not to delete parts while a download is in flight.
+// ActiveZipStreamCount returns how many HTTP streams are actively downloading parts of jobID.
+func (h *FileHandler) ActiveZipStreamCount(jobID string) int {
+	h.zipMu.Lock()
+	n := h.activeZipStreams[jobID]
+	h.zipMu.Unlock()
+	return n
+}
+
+// ServeZipPart streams a single assembled ZIP part from local node temp storage.
 func (h *FileHandler) ServeZipPart(c echo.Context) error {
 	jobID := c.Param("id")
 	partIndex, err := strconv.Atoi(c.Param("partIndex"))
@@ -33,8 +43,10 @@ func (h *FileHandler) ServeZipPart(c echo.Context) error {
 		return c.JSON(http.StatusBadRequest, map[string]string{"message": "Invalid part index"})
 	}
 
-	ctx := c.Request().Context()
+	h.beginDownload()
+	defer h.endDownload()
 
+	ctx := c.Request().Context()
 	job, err := h.grpcClient.GetZipJob(ctx, jobID)
 	if err != nil {
 		h.logger.Error("gRPC GetZipJob failed", "jobId", jobID, "error", err)
@@ -65,17 +77,8 @@ func (h *FileHandler) ServeZipPart(c echo.Context) error {
 		return c.JSON(http.StatusNotFound, map[string]string{"message": "Part not found"})
 	}
 
-	// Mark this stream active so the NestJS cleanup cron skips the job's parts
-	// while the download is in flight. DECR on every exit path via defer; the TTL
-	// is the backstop if the process dies before the defer runs.
-	activeKey := zipStreamActivePrefix + jobID
-	h.redisClient.Incr(ctx, activeKey)
-	h.redisClient.Expire(ctx, activeKey, zipStreamActiveTTL)
-	defer func() {
-		if n, derr := h.redisClient.Decr(context.Background(), activeKey).Result(); derr == nil && n <= 0 {
-			h.redisClient.Del(context.Background(), activeKey)
-		}
-	}()
+	h.incActiveZipStream(jobID)
+	defer h.decActiveZipStream(jobID)
 
 	stream, err := h.tempStorage.Read(partKey)
 	if err != nil {
@@ -85,24 +88,18 @@ func (h *FileHandler) ServeZipPart(c echo.Context) error {
 	defer stream.Close()
 
 	filename := zipPartFilename(job.CreatedAt, partIndex, len(job.Parts))
-
 	resp := c.Response()
 	resp.Header().Set(echo.HeaderContentType, "application/zip")
 	resp.Header().Set(echo.HeaderContentLength, strconv.FormatInt(partSize, 10))
 	resp.Header().Set(echo.HeaderContentDisposition, fmt.Sprintf(`attachment; filename="%s"`, filename))
 	resp.WriteHeader(http.StatusOK)
 
-	// io.Copy stops with an error the moment the client disconnects; the defer
-	// still releases the active-stream counter. Log non-abort errors only.
 	if _, err := io.Copy(resp, stream); err != nil {
 		h.logger.Debug("ZIP part stream ended early", "jobId", jobID, "part", partIndex, "error", err)
 	}
 	return nil
 }
 
-// zipPartFilename builds the download_<timestamp>[_partNN].zip name. createdAt
-// is the job's ISO8601 creation time; a parse failure falls back to now so a
-// malformed timestamp never blocks the download.
 func zipPartFilename(createdAt string, partIndex, partCount int) string {
 	t, err := time.Parse(time.RFC3339, createdAt)
 	if err != nil {

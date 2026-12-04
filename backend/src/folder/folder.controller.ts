@@ -10,6 +10,7 @@ import {
   Query,
   Req,
   Res,
+  HttpStatus,
   UseInterceptors,
   UseGuards,
   Logger,
@@ -246,6 +247,15 @@ export class FolderController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
+    const redirectUrl =
+      await this.folderService.resolveSharedFolderTransferRedirect(
+        token,
+        fileId,
+        'download',
+      );
+    if (redirectUrl) {
+      return res.redirect(HttpStatus.TEMPORARY_REDIRECT, redirectUrl);
+    }
     const downloadInfo = await this.folderService.getSharedFileDownloadInfo(
       token,
       fileId,
@@ -267,6 +277,15 @@ export class FolderController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
+    const redirectUrl =
+      await this.folderService.resolveSharedFolderTransferRedirect(
+        token,
+        fileId,
+        'stream',
+      );
+    if (redirectUrl) {
+      return res.redirect(HttpStatus.TEMPORARY_REDIRECT, redirectUrl);
+    }
     const downloadInfo = await this.folderService.getSharedFileDownloadInfo(
       token,
       fileId,

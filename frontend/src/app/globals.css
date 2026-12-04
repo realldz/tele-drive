@@ -19,13 +19,15 @@ body {
   font-family: var(--font-sans), Arial, Helvetica, sans-serif;
 }
 
-/* Ensure input fields have consistent dark text */
-input,
-textarea,
-select {
-  color: #171717;
-}
+@layer base {
+  /* Default form controls to dark text while allowing Tailwind utilities to override */
+  input,
+  textarea,
+  select {
+    color: #171717;
+  }
 
-input::placeholder {
-  color: #9ca3af;
+  input::placeholder {
+    color: #9ca3af;
+  }
 }

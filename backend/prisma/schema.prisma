@@ -85,6 +85,7 @@ model FileRecord {
   // Async upload buffer
   tempStorageKey    String?     // Abstract key trong TempStorage (null khi đã upload Telegram xong)
   bufferRetries     Int         @default(0) // Số lần retry dispatch Telegram
+  bufferNodeId      String?     // Sticky TransferNode ID giữ file đệm trên đĩa local
 
   // Sharing
   visibility        String      @default("PRIVATE") // PRIVATE | PUBLIC_LINK | SHARED
@@ -123,6 +124,7 @@ model FileRecord {
 
   @@index([folderId, deletedAt])
   @@index([status, createdAt])
+  @@index([bufferNodeId, status])
   @@index([deletedAt, telegram_deleted])
   @@index([telegram_delete_failed, delete_retry_count, last_retry_at])
 }
@@ -155,9 +157,11 @@ model FileChunk {
 
   // Async upload buffer for chunks
   tempStorageKey    String?    // Abstract key trong TempStorage (null khi đã upload Telegram xong)
+  bufferNodeId      String?    // Sticky TransferNode ID giữ chunk đệm trên đĩa local
   status            String     @default("complete") // "buffered" | "complete"
 
   @@unique([fileId, chunkIndex])
+  @@index([bufferNodeId, status])
 }
 
 model DownloadJob {
@@ -165,6 +169,7 @@ model DownloadJob {
   userId          String?
   user            User?     @relation(fields: [userId], references: [id], onDelete: Cascade)
   shareToken      String?
+  assignedNodeId  String?
   status          String    @default("pending") // pending | collecting | zipping | splitting | ready | failed | expired
   fileIds         Json      @default("[]")
   folderIds       Json      @default("[]")
@@ -179,5 +184,41 @@ model DownloadJob {
 
   @@index([status, expiresAt])
   @@index([userId, status])
+  @@index([assignedNodeId, status])
+}
+
+model TransferNode {
+  id              String    @id @default(uuid())
+  name            String
+  tokenHash       String    @unique
+  tokenPrefix     String
+  publicUrl       String?
+  region          String?
+  weight          Int       @default(100)
+  isBootstrap     Boolean   @default(false)
+  desiredState    String    @default("ACTIVE") // ACTIVE | PAUSED | DRAINING
+  workerPoolSize  Int?
+  maxBufferDiskMb Int?
+  logLevel        String?
+  lastSeenAt      DateTime?
+  disconnectedAt  DateTime?
+  hostname        String?
+  reportedVersion String?
+  recentAlerts    Json      @default("[]")
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+}
+
+model TelegramBot {
+  id              String   @id @default(uuid())
+  botId           BigInt   @unique
+  username        String
+  encryptedToken  String
+  isMain          Boolean  @default(false)
+  isUploadEnabled Boolean  @default(true)
+  rateLimitPerMin Int      @default(18)
+  status          String   @default("ACTIVE") // ACTIVE | UNAUTHORIZED
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
 }
 

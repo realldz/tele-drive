@@ -2,210 +2,157 @@ package telegram
 
 import (
 	"context"
-	"fmt"
-	"strconv"
-	"strings"
+	"errors"
+	"io"
+	"log/slog"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
+	pb "github.com/realldz/tele-drive/backend-transfer-go/internal/grpc/proto"
 )
 
-const AcquireSlotLua = `
-  local key = KEYS[1]
-  local now = tonumber(ARGV[1])
-  local windowMs = tonumber(ARGV[2])
-  local limit = tonumber(ARGV[3])
-  local uuid = ARGV[4]
-
-  redis.call('ZREMRANGEBYSCORE', key, '-inf', now - windowMs)
-  
-  local latest = redis.call('ZRANGE', key, -1, -1, 'WITHSCORES')
-  if latest and #latest >= 2 then
-    local latestScore = tonumber(latest[2])
-    if now - latestScore < 1000 then
-      return 0
-    end
-  end
-
-  local count = redis.call('ZCARD', key)
-  if count < limit then
-    redis.call('ZADD', key, now, uuid)
-    redis.call('PEXPIRE', key, windowMs + 10000)
-    return 1
-  end
-  return 0
-`
-
-type BotRateLimiter struct {
-	rdb      *redis.Client
-	botIDs   []int64
-	windowMs int64
-	limit    int
-	luaSHA   string
-	rrIndex  uint32
+// BotLeaseClient is the slice of CoreClient used to acquire centralized upload bot leases.
+type BotLeaseClient interface {
+	AcquireUploadBotLease(ctx context.Context, nodeID string, timeoutMs int32, excludeBotIDs []int64) (*pb.AcquireBotLeaseResponse, error)
 }
 
-func NewBotRateLimiter(rdb *redis.Client, botIDs []int64, limit int) *BotRateLimiter {
-	// Pre-compile the Lua script
-	sha, err := rdb.ScriptLoad(context.Background(), AcquireSlotLua).Result()
-	if err != nil {
-		// Fallback to sending raw script if script load fails
-		sha = ""
-	}
+// UploadSlotLimiter abstracts upload bot slot acquisition for TelegramClient.
+type UploadSlotLimiter interface {
+	AcquireUploadSlot(ctx context.Context, excludeBotIDs ...int64) (int64, error)
+	SetLocalBotIDs(botIDs []int64)
+}
 
-	return &BotRateLimiter{
-		rdb:      rdb,
-		botIDs:   botIDs,
-		windowMs: 60000, // 60 seconds
-		limit:    limit,
-		luaSHA:   sha,
+// RemoteBotRateLimiter coordinates upload rate-limiting across all Transfer Nodes
+// by requesting upload bot leases from Core via gRPC AcquireUploadBotLease.
+// When leaseClient is nil (e.g. unit tests without Core), it falls back to
+// round-robin selection over locally configured upload bot IDs.
+type RemoteBotRateLimiter struct {
+	leaseClient BotLeaseClient
+	nodeID      string
+	timeoutMs   int32
+	logger      *slog.Logger
+
+	mu          sync.RWMutex
+	localBotIDs []int64
+	rrIndex     atomic.Uint32
+}
+
+// NewRemoteBotRateLimiter creates a centralized gRPC-backed bot lease limiter.
+func NewRemoteBotRateLimiter(leaseClient BotLeaseClient, nodeID string, logger *slog.Logger) *RemoteBotRateLimiter {
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	return &RemoteBotRateLimiter{
+		leaseClient: leaseClient,
+		nodeID:      nodeID,
+		timeoutMs:   5000,
+		logger:      logger,
 	}
 }
 
-func (rl *BotRateLimiter) AcquireUploadSlot(ctx context.Context) (int64, error) {
-	reqUUID := uuid.New().String()
+// SetNodeID updates the optional node identifier sent on lease requests.
+func (r *RemoteBotRateLimiter) SetNodeID(nodeID string) {
+	r.mu.Lock()
+	r.nodeID = nodeID
+	r.mu.Unlock()
+}
+
+// SetLocalBotIDs updates the fallback list of upload-enabled bot IDs.
+func (r *RemoteBotRateLimiter) SetLocalBotIDs(botIDs []int64) {
+	cp := append([]int64(nil), botIDs...)
+	r.mu.Lock()
+	r.localBotIDs = cp
+	r.mu.Unlock()
+}
+
+// AcquireUploadSlot obtains a bot ID permitted to upload now, honoring any wait_ms
+// returned by Core and aborting cleanly on context cancellation.
+func (r *RemoteBotRateLimiter) AcquireUploadSlot(ctx context.Context, excludeBotIDs ...int64) (int64, error) {
+	if r.leaseClient == nil {
+		return r.acquireFallbackLocal(ctx, excludeBotIDs)
+	}
+
+	r.mu.RLock()
+	nodeID := r.nodeID
+	r.mu.RUnlock()
 
 	for {
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return 0, err
 		}
 
-		now := time.Now().UnixNano() / int64(time.Millisecond)
-		botCount := len(rl.botIDs)
-		if botCount == 0 {
-			return 0, fmt.Errorf("no bots configured")
-		}
-
-		// Round-robin index selection
-		idx := atomic.AddUint32(&rl.rrIndex, 1) - 1
-		startIdx := int(idx % uint32(botCount))
-
-		var acquiredBotID int64 = 0
-
-		for i := 0; i < botCount; i++ {
-			botID := rl.botIDs[(startIdx+i)%botCount]
-			key := fmt.Sprintf("ratelimit:upload:%d", botID)
-
-			var res interface{}
-			var err error
-			if rl.luaSHA != "" {
-				res, err = rl.rdb.EvalSha(ctx, rl.luaSHA, []string{key}, now, rl.windowMs, rl.limit, reqUUID).Result()
-				if err != nil && strings.Contains(err.Error(), "NOSCRIPT") {
-					// Fallback to eval
-					res, err = rl.rdb.Eval(ctx, AcquireSlotLua, []string{key}, now, rl.windowMs, rl.limit, reqUUID).Result()
-				}
-			} else {
-				res, err = rl.rdb.Eval(ctx, AcquireSlotLua, []string{key}, now, rl.windowMs, rl.limit, reqUUID).Result()
-			}
-
-			if err != nil {
-				// Log error and continue to next bot
-				continue
-			}
-
-			if val, ok := res.(int64); ok && val == 1 {
-				acquiredBotID = botID
-				break
-			}
-		}
-
-		if acquiredBotID != 0 {
-			return acquiredBotID, nil
-		}
-
-		// All bots are full - wait
-		waitMs, err := rl.GetWaitTimeMs(ctx)
+		resp, err := r.leaseClient.AcquireUploadBotLease(ctx, nodeID, r.timeoutMs, excludeBotIDs)
 		if err != nil {
-			waitMs = 1000 // default fallback wait
-		} else if waitMs > 0 {
-			waitMs += 100 // add extra buffer to prevent double-hitting
-		} else {
-			waitMs = 1000
-		}
-
-		select {
-		case <-ctx.Done():
-			return 0, ctx.Err()
-		case <-time.After(time.Duration(waitMs) * time.Millisecond):
-		}
-	}
-}
-
-func (rl *BotRateLimiter) GetWaitTimeMs(ctx context.Context) (int64, error) {
-	botCount := len(rl.botIDs)
-	if botCount == 0 {
-		return 0, nil
-	}
-
-	now := time.Now().UnixNano() / int64(time.Millisecond)
-	pipe := rl.rdb.Pipeline()
-
-	for _, botID := range rl.botIDs {
-		key := fmt.Sprintf("ratelimit:upload:%d", botID)
-		pipe.ZRemRangeByScore(ctx, key, "-inf", strconv.FormatInt(now-rl.windowMs, 10))
-		pipe.ZCard(ctx, key)
-		pipe.ZRangeWithScores(ctx, key, 0, 0)
-		pipe.ZRangeWithScores(ctx, key, -1, -1)
-	}
-
-	cmders, err := pipe.Exec(ctx)
-	// Ignore redis.Nil, but check other critical errors
-	if err != nil && err != redis.Nil {
-		return 0, err
-	}
-
-	minWait := rl.windowMs
-	anyAvailable := false
-
-	for i := 0; i < botCount; i++ {
-		offset := i * 4
-		cardCmd := cmders[offset+1].(*redis.IntCmd)
-		oldestCmd := cmders[offset+2].(*redis.ZSliceCmd)
-		latestCmd := cmders[offset+3].(*redis.ZSliceCmd)
-
-		count, err := cardCmd.Result()
-		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
+			r.logger.Warn("telegram.bot_lease.rpc_error", "error", err)
+			if err := sleepWithContext(ctx, 500*time.Millisecond); err != nil {
+				return 0, err
+			}
 			continue
 		}
 
-		if count < int64(rl.limit) {
-			// Has capacity in 60s window. Now check 1s interval.
-			var wait int64 = 0
-			latest, err := latestCmd.Result()
-			if err == nil && len(latest) > 0 {
-				latestScore := int64(latest[0].Score)
-				wait = latestScore + 1000 - now
+		if resp.Granted && resp.BotId != 0 {
+			if resp.WaitMs > 0 {
+				if err := sleepWithContext(ctx, time.Duration(resp.WaitMs)*time.Millisecond); err != nil {
+					return 0, err
+				}
 			}
-			if wait <= 0 {
-				anyAvailable = true
-				return 0, nil // Bot is immediately available
-			}
-			if wait < minWait {
-				minWait = wait
-			}
-		} else {
-			// Window is full. Must wait for oldest slot to expire.
-			var wait = rl.windowMs
-			oldest, err := oldestCmd.Result()
-			if err == nil && len(oldest) > 0 {
-				oldestScore := int64(oldest[0].Score)
-				wait = oldestScore + rl.windowMs - now
-			}
-			if wait < minWait {
-				minWait = wait
-			}
+			return resp.BotId, nil
+		}
+
+		waitMs := resp.WaitMs
+		if waitMs <= 0 {
+			waitMs = 500
+		} else if waitMs > 10000 {
+			waitMs = 10000
+		}
+		r.logger.Debug("telegram.bot_lease.waiting", "waitMs", waitMs)
+		if err := sleepWithContext(ctx, time.Duration(waitMs)*time.Millisecond); err != nil {
+			return 0, err
 		}
 	}
+}
 
-	if anyAvailable {
-		return 0, nil
+func (r *RemoteBotRateLimiter) acquireFallbackLocal(ctx context.Context, excludeBotIDs []int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-	if minWait < 0 {
-		return 0, nil
+	r.mu.RLock()
+	bots := r.localBotIDs
+	r.mu.RUnlock()
+
+	if len(bots) == 0 {
+		return 0, errors.New("no upload bots configured")
 	}
-	return minWait, nil
+
+	excluded := make(map[int64]bool, len(excludeBotIDs))
+	for _, id := range excludeBotIDs {
+		excluded[id] = true
+	}
+
+	start := int((r.rrIndex.Add(1) - 1) % uint32(len(bots)))
+	for i := 0; i < len(bots); i++ {
+		cand := bots[(start+i)%len(bots)]
+		if !excluded[cand] {
+			return cand, nil
+		}
+	}
+	return 0, errors.New("all configured upload bots excluded")
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

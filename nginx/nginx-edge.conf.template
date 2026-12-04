@@ -1,22 +1,15 @@
 # ─── Edge nginx (HOST-CORE, public :80/:443) ────────────────────────────────
-# Public reverse proxy on the control-plane host. Routes control-plane traffic to
-# the local backend-core / frontend, and ALL data-plane traffic (file download/
-# stream, transfer API, S3 object I/O) across to the Go transfer service on the
-# SEPARATE Go host(s) via the `go_data_plane` upstream (built from ${GO_UPSTREAM}).
+# Public reverse proxy on the control-plane host. Routes control-plane traffic
+# (including the outbound Transfer Node WSS-to-gRPC tunnel at
+# /api/v1/internal/node-tunnel and /v1/internal/node-tunnel) to local
+# backend-core:3001, and serves the Next.js frontend.
 #
-# Differences vs the single-host nginx.conf.template:
-#   - Data-plane proxy_pass targets are the `go_data_plane` upstream (cross-host)
-#     instead of backend-transfer:3001 (in-compose).
-#   - The :8088 Telegram fast-path block is GONE — it lives on the Go host now
-#     (nginx-fastpath.conf.template) so Telegram traffic never crosses the link.
-#
-# Data-plane requests are proxied to the named upstream `go_data_plane` (below),
-# NOT a literal host:port. The entrypoint expands ${GO_UPSTREAM} — a comma/space-
-# separated list of Go host:port entries — into the upstream's server lines:
-#   one entry  → single Go host (unchanged single-host behavior)
-#   many       → round_robin across every Go host, with passive health ejection
-# This is the edge-side horizontal scaling for the data plane (the Go→NestJS gRPC
-# path already round_robins via dns:///).
+# In the distributed Transfer Node topology, browsers and S3 clients connect
+# directly to each Transfer Node's publicUrl / S3_DOMAIN, so GO_UPSTREAM on the
+# core host is OPTIONAL (defaults to empty). When GO_UPSTREAM is set, legacy
+# edge data-plane routes continue proxying across to `go_data_plane`; when
+# GO_UPSTREAM is unset, `go_data_plane` renders a safe placeholder server and
+# data-plane fallback locations return a clear 503 JSON diagnostic.
 
 # WebSocket upgrade mapping (must be in http context, outside server blocks)
 map $http_upgrade $connection_upgrade {
@@ -24,53 +17,42 @@ map $http_upgrade $connection_upgrade {
     ''      close;
 }
 
-# ─── Go data-plane upstream (round_robin across one or more Go hosts) ─────────
-# The server lines below are rendered by entrypoint-edge.sh from GO_UPSTREAM:
-# one `server <host:port> max_fails=3 fail_timeout=30s;` line per entry. With a
-# single entry this is a plain single-target proxy; with several, nginx load-
-# balances (default round_robin) and ejects a host for fail_timeout after max_fails
-# consecutive errors, so a dead Go host stops receiving traffic until it recovers.
-# Static server list: DNS-name entries resolve once at config load (fine for fixed
-# private-IP hosts). Container-DNS that changes at runtime would need a resolver.
+# Whether an optional cross-host GO_UPSTREAM was configured ("1" or "0").
+map "${GO_UPSTREAM_ENABLED}" $go_upstream_enabled {
+    default "${GO_UPSTREAM_ENABLED}";
+}
+
+# ─── Optional Go data-plane upstream ──────────────────────────────────────────
+# Rendered by entrypoint-edge.sh from GO_UPSTREAM (or a placeholder 127.0.0.1:65535
+# entry when GO_UPSTREAM is unset so `nginx -t` always passes).
 upstream go_data_plane {
 ${GO_UPSTREAM_SERVERS}
 }
 
 # ─── S3 data-plane vs control-plane classification ───────────────────
-# On the S3 domain, object data I/O (GetObject/PutObject/HeadObject) is served
-# directly by the Go transfer service; everything else (bucket ops, multipart
-# orchestration, CopyObject, DeleteObject, ListParts) stays on NestJS core.
-#
-# These maps feed $s3_object_upstream, used by the object location block below.
-
-# uploadId present in the query → a multipart sub-op (UploadPart / ListParts /
-# CompleteMultipart / AbortMultipart). Case-insensitive match on the raw query.
 map $args $s3_has_upload_id {
     default                    "0";
     "~(^|&)[Uu]pload[Ii]d="    "1";
 }
 
-# x-amz-copy-source header present → CopyObject (control plane, NestJS).
+map $args $s3_has_part_number {
+    default                       "0";
+    "~(^|&)[Pp]art[Nn]umber="     "1";
+}
+
 map $http_x_amz_copy_source $s3_has_copy_source {
     default "1";
     ""      "0";
 }
 
-# Object-path upstream selector. Key = "METHOD:hasUploadId:hasCopySource".
-#   GET/HEAD without uploadId         → Go (GetObject / HeadObject)
-#   PUT without uploadId, no copy-src → Go (PutObject)
-# Everything else (uploadId set, copy-source set, DELETE, POST) → NestJS.
-map "$request_method:$s3_has_upload_id:$s3_has_copy_source" $s3_object_upstream {
-    default        "control";
-    "~^GET:0:"     "data";
-    "~^HEAD:0:"    "data";
-    "PUT:0:0"      "data";
+map "$request_method:$s3_has_upload_id:$s3_has_part_number:$s3_has_copy_source" $s3_object_upstream {
+    default          "control";
+    "~^GET:0:"       "data";
+    "~^HEAD:0:"      "data";
+    "PUT:0:0:0"      "data";
+    "PUT:1:1:0"      "data";
 }
 
-# Access log line that records which upstream served each S3 request — makes the
-# data/control split auditable from logs alone. $request_id chains with the
-# X-Request-ID forwarded to upstreams so a request is greppable edge → Go → NestJS.
-# Signed S3 bucket names take precedence over legacy transfer/public URLs.
 map $args $s3_presigned_request {
     default 0;
     "~(^|&)X-Amz-Algorithm=AWS4-HMAC-SHA256(&|$)" 1;
@@ -123,6 +105,8 @@ server {
     server_name ${APP_DOMAIN};
     client_max_body_size 0;
 
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
     ssl_certificate     /etc/nginx/ssl/${SSL_CERT_FILE};
     ssl_certificate_key /etc/nginx/ssl/${SSL_KEY_FILE};
 
@@ -130,10 +114,51 @@ server {
     ssl_ciphers HIGH:!aNULL:!MD5;
     ssl_prefer_server_ciphers on;
 
-    # Folder share download/stream routes -> Go Transfer (cross-host)
-    location ~ ^/api/v1/folders/share/[^/]+/(download|stream)/[^/]+$ {
+    # Outbound Transfer Node WSS-to-gRPC tunnel (/api/v1/internal/node-tunnel -> /v1/internal/node-tunnel)
+    location ^~ /api/v1/internal/node-tunnel {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://go_data_plane;
+        proxy_pass http://$core_upstream:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+
+    # Outbound Transfer Node WSS-to-gRPC tunnel (direct /v1/internal/node-tunnel)
+    location ^~ /v1/internal/node-tunnel {
+        set $core_upstream backend-core;
+        proxy_pass http://$core_upstream:3001$request_uri;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+
+    # Folder share download/stream routes: proxy to go_data_plane when configured,
+    # otherwise proxy to backend-core:3001 so FolderController 307-redirects
+    # browsers/<video> directly to the scheduled Transfer Node's publicUrl.
+    location ~ ^/api/v1/folders/share/[^/]+/(download|stream)/[^/]+$ {
+        set $edge_target go_data_plane;
+        if ($go_upstream_enabled = "0") {
+            set $edge_target backend-core:3001;
+        }
+        rewrite ^/api/(.*) /$1 break;
+        proxy_pass http://$edge_target;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -148,8 +173,9 @@ server {
 
     # Upload metadata endpoints (simple upload, init, complete, abort, status) -> NestJS
     location ~ ^/api/v1/transfer/upload$ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -162,8 +188,9 @@ server {
     }
 
     location ~ ^/api/v1/transfer/upload/init$ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -176,8 +203,9 @@ server {
     }
 
     location ~ ^/api/v1/transfer/upload/[^/]+/(complete|abort|status)$ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -189,8 +217,64 @@ server {
         proxy_request_buffering off;
     }
 
-    # Transfer API routes (new canonical paths) -> Go Transfer (cross-host)
+    # Control-plane transfer & file endpoints (config, buffer-status, buffer-retry,
+    # stream-cookie, signed download/preview token minting via NodeScheduler) -> NestJS
+    location ~ ^/api/v1/(transfer|files)/(config|buffer-status|stream-cookie(/guest)?|share/[^/]+/(download-token|preview-token)|[^/]+/(download-token|preview-token|buffer-retry))$ {
+        set $core_upstream backend-core;
+        rewrite ^/api/(.*) /$1 break;
+        proxy_pass http://$core_upstream:3001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        client_max_body_size 2000m;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+
+    location ~ ^/api/files/(config|buffer-status|stream-cookie(/guest)?|share/[^/]+/(download-token|preview-token)|[^/]+/(download-token|preview-token|buffer-retry))$ {
+        set $core_upstream backend-core;
+        rewrite ^/api/files/(.*) /v1/files/$1 break;
+        proxy_pass http://$core_upstream:3001;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        client_max_body_size 2000m;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+
+    # Cookie-authenticated media stream fallback: when GO_UPSTREAM is unset,
+    # FileController.redirectStreamByCookie 307-redirects <video> to the scheduled
+    # Transfer Node's publicUrl.
+    location ~ ^/api/v1/(transfer|files)/stream/[^/]+$ {
+        set $edge_target go_data_plane;
+        if ($go_upstream_enabled = "0") {
+            set $edge_target backend-core:3001;
+        }
+        rewrite ^/api/(.*) /$1 break;
+        proxy_pass http://$edge_target;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        client_max_body_size 2000m;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+        proxy_request_buffering off;
+        proxy_buffering off;
+    }
+
+    # Transfer API routes -> optional Go Transfer fallback (when GO_UPSTREAM is set)
     location /api/v1/transfer/ {
+        default_type application/json;
+        if ($go_upstream_enabled = "0") {
+            return 503 '{"error":"Direct Transfer Node routing is active; configure publicUrl on Transfer Nodes or set GO_UPSTREAM."}';
+        }
         rewrite ^/api/v1/transfer/(.*) /v1/transfer/$1 break;
         proxy_pass http://go_data_plane;
         proxy_set_header Host $host;
@@ -205,14 +289,11 @@ server {
         proxy_buffering off;
     }
 
-    # ZIP create/status -> NestJS core (control plane: DB, bandwidth, folder
-    # recursion). The part stream (download-zip/{id}/file/N) is NOT matched here,
-    # so it falls through to the generic /api/v1/transfer/ block -> Go data plane.
-    # Regex locations take priority over the transfer prefix block regardless of
-    # order. Mirrors the upload metadata exception above.
+    # ZIP create/status -> NestJS core (control plane)
     location ~ ^/api/v1/transfer/download-zip(/shared|/[^/]+/status)?$ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -224,8 +305,12 @@ server {
         proxy_request_buffering off;
     }
 
-    # Legacy file API routes (non-upload) -> Go Transfer (cross-host)
-    location ~ ^/api/v1/files/(config|buffer-status|stream-cookie|d/[^/]+|p/[^/]+|stream/[^/]+|share/stream/[^/]+|share/[^/]+/(download-token|preview-token)|[^/]+/(download-token|preview-token))($|/|\?) {
+    # Legacy file binary data-plane routes -> optional Go Transfer fallback
+    location ~ ^/api/v1/files/(d/[^/]+|p/[^/]+|share/stream/[^/]+)($|/) {
+        default_type application/json;
+        if ($go_upstream_enabled = "0") {
+            return 503 '{"error":"Direct Transfer Node routing is active; configure publicUrl on Transfer Nodes or set GO_UPSTREAM."}';
+        }
         rewrite ^/api/v1/files/(.*) /v1/transfer/$1 break;
         proxy_pass http://go_data_plane;
         proxy_set_header Host $host;
@@ -240,8 +325,12 @@ server {
         proxy_buffering off;
     }
 
-    # Legacy file API routes (unversioned backward compatibility) -> Go Transfer (cross-host)
-    location ~ ^/api/files/(config|buffer-status|stream-cookie|d/[^/]+|p/[^/]+|stream/[^/]+|share/stream/[^/]+|share/[^/]+/(download-token|preview-token)|[^/]+/(download-token|preview-token))($|/|\?) {
+    # Legacy file binary data-plane routes (unversioned backward compatibility) -> optional Go Transfer fallback
+    location ~ ^/api/files/(d/[^/]+|p/[^/]+|stream/[^/]+|share/stream/[^/]+)($|/) {
+        default_type application/json;
+        if ($go_upstream_enabled = "0") {
+            return 503 '{"error":"Direct Transfer Node routing is active; configure publicUrl on Transfer Nodes or set GO_UPSTREAM."}';
+        }
         rewrite ^/api/files/(.*) /v1/transfer/$1 break;
         proxy_pass http://go_data_plane;
         proxy_set_header Host $host;
@@ -258,8 +347,9 @@ server {
 
     # Core API routes exposed behind /api
     location /api/folders {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -271,8 +361,9 @@ server {
     }
 
     location /api/folders/ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -285,37 +376,31 @@ server {
 
     # Backend API — strip /api prefix and proxy to backend
     location /api/ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
-        # Large file uploads
         client_max_body_size 2000m;
         proxy_read_timeout 600s;
         proxy_send_timeout 600s;
     }
 
-    # The S3-compatible API is served ONLY on the dedicated S3 domain
-    # ($S3_DOMAIN, server block below). The app-domain S3 paths were removed:
-    # SigV4 signs Host + URI, so they cannot be routed to the Go data plane
-    # (Host=$APP_DOMAIN ≠ $S3_DOMAIN trips Go's host filter; stripping the
-    # prefix changes the canonical URI and breaks the signature).
-    #
-    # This block must short-circuit BOTH /s3* and /api/s3* — otherwise the
-    # /api/ catch-all above would rewrite /api/s3/... → /s3/... and proxy it to
-    # backend-core, hitting the S3 data-plane guard (S3_DATA_PLANE_OWNER=go)
-    # and logging a false "nginx routing broken" error. Regex locations take
-    # priority over the /api/ prefix match, so this wins regardless of order.
+    # Short-circuit S3 API paths on app domain
     location ~ ^/(api/)?s3(/|$) {
         default_type application/json;
         return 404 '{"error":"S3 API is served on the dedicated S3 domain only. Use the endpoint shown on the S3 keys page."}';
     }
 
-    # Direct file/stream routes used by signed download links and media streaming -> Go Transfer (cross-host)
+    # Direct file/stream routes -> optional Go Transfer fallback
     location /files/ {
+        default_type application/json;
+        if ($go_upstream_enabled = "0") {
+            return 503 '{"error":"Direct Transfer Node routing is active; configure publicUrl on Transfer Nodes or set GO_UPSTREAM."}';
+        }
         rewrite ^/files/(.*) /v1/transfer/$1 break;
         proxy_pass http://go_data_plane;
         proxy_set_header Host $host;
@@ -332,7 +417,8 @@ server {
 
     # Public S3 object access (no auth required)
     location /public/ {
-        proxy_pass http://backend-core:3001;
+        set $core_upstream backend-core;
+        proxy_pass http://$core_upstream:3001$request_uri;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -347,8 +433,9 @@ server {
 
     # Public S3 object access via /api (no auth required)
     location /api/public/ {
+        set $core_upstream backend-core;
         rewrite ^/api/(.*) /$1 break;
-        proxy_pass http://backend-core:3001;
+        proxy_pass http://$core_upstream:3001;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -363,7 +450,8 @@ server {
 
     # Frontend — default route
     location / {
-        proxy_pass http://frontend:3000;
+        set $frontend_upstream frontend;
+        proxy_pass http://$frontend_upstream:3000$request_uri;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -373,7 +461,7 @@ server {
     }
 }
 
-# ─── S3 Domain (for s3.example.com) ─────────────────────────────────
+# ─── S3 Domain (optional core-edge fallback; production points S3 DNS at Transfer Nodes) ───
 server {
     listen 80;
     listen 443 ssl;
@@ -390,11 +478,9 @@ server {
     access_log /var/log/nginx/s3_access.log s3_split;
     resolver 127.0.0.11 valid=10s ipv6=off;
 
-    # Bucket-only paths ("/", "/<bucket>", "/<bucket>/") → NestJS control plane.
-    # Covers ListBuckets, ListObjects, CreateBucket, HeadBucket, DeleteBucket,
-    # DeleteObjects (POST ?delete). No object key, so never data-plane.
     location ~ ^/[^/]*/?$ {
-        proxy_pass http://backend-core:3001;
+        set $core_upstream backend-core;
+        proxy_pass http://$core_upstream:3001$request_uri;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -406,14 +492,8 @@ server {
         proxy_send_timeout 600s;
     }
 
-    # Object paths ("/<bucket>/<key...>") — split by method/query/header.
-    # Data plane (GetObject/PutObject/HeadObject) → Go; everything else
-    # (multipart sub-ops, CopyObject, DeleteObject) → NestJS. Both backends
-    # receive the bare signed path unchanged: NestJS rewrites it to /s3/* in
-    # bootstrap, Go registers bare /:bucket/* routes — so NO rewrite here, or
-    # the SigV4 canonical path would diverge from the client signature.
     location / {
-        # Authorization + all x-amz-* must reach the data plane intact for SigV4.
+        default_type application/json;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -425,15 +505,30 @@ server {
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
 
+        set $s3_data_blocked "0";
+        if ($s3_object_upstream = "data") {
+            set $s3_data_blocked "1";
+        }
+        if ($go_upstream_enabled = "1") {
+            set $s3_data_blocked "0";
+        }
+        if ($s3_data_blocked = "1") {
+            return 503 '{"error":"Point S3_DOMAIN DNS directly at Transfer Nodes or set GO_UPSTREAM on core edge."}';
+        }
+
         if ($s3_object_upstream = "data") {
             proxy_pass http://go_data_plane;
             break;
         }
-        proxy_pass http://backend-core:3001;
+        set $core_upstream backend-core;
+        proxy_pass http://$core_upstream:3001$request_uri;
     }
 
-    # Redirect target for data I/O — goes to Go transfer service (cross-host)
     location /transfer {
+        default_type application/json;
+        if ($go_upstream_enabled = "0") {
+            return 503 '{"error":"Point S3_DOMAIN DNS directly at Transfer Nodes or set GO_UPSTREAM on core edge."}';
+        }
         if ($s3_legacy_target != "") {
             proxy_pass http://$s3_legacy_target$request_uri;
             break;
@@ -450,8 +545,11 @@ server {
         proxy_send_timeout 3600s;
     }
 
-    # Public URLs — goes to Go transfer service (cross-host)
     location /public {
+        default_type application/json;
+        if ($go_upstream_enabled = "0") {
+            return 503 '{"error":"Point S3_DOMAIN DNS directly at Transfer Nodes or set GO_UPSTREAM on core edge."}';
+        }
         if ($s3_legacy_target != "") {
             proxy_pass http://$s3_legacy_target$request_uri;
             break;

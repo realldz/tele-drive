@@ -2,57 +2,60 @@ package telegram
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/redis/go-redis/v9"
+	pb "github.com/realldz/tele-drive/backend-transfer-go/internal/grpc/proto"
 )
 
-func TestBotRateLimiter(t *testing.T) {
-	ctx := context.Background()
-	rdb := redis.NewClient(&redis.Options{
-		Addr: "localhost:6379",
-	})
-	
-	// Check if Redis is available
-	_, err := rdb.Ping(ctx).Result()
-	if err != nil {
-		t.Skip("Redis not available on localhost:6379, skipping integration test")
-		return
-	}
-	defer rdb.Close()
+type fakeLeaseClient struct {
+	calls atomic.Int32
+	fn    func(call int32, exclude []int64) (*pb.AcquireBotLeaseResponse, error)
+}
 
-	// Clear potential keys
-	rdb.Del(ctx, "ratelimit:upload:1", "ratelimit:upload:2")
+func (f *fakeLeaseClient) AcquireUploadBotLease(_ context.Context, _ string, _ int32, exclude []int64) (*pb.AcquireBotLeaseResponse, error) {
+	n := f.calls.Add(1)
+	return f.fn(n, exclude)
+}
 
-	botIDs := []int64{1, 2}
-	limit := 3 // Allow max 3 requests per 60s per bot
-	limiter := NewBotRateLimiter(rdb, botIDs, limit)
-
-	// Test acquiring slots
-	for i := 0; i < 6; i++ {
-		botID, err := limiter.AcquireUploadSlot(ctx)
-		if err != nil {
-			t.Fatalf("Failed to acquire slot on iteration %d: %v", i, err)
-		}
-		t.Logf("Acquired bot: %d", botID)
-		
-		// Space requests slightly so they don't violate the 1-second interval requirement
-		time.Sleep(1010 * time.Millisecond)
+func TestRemoteBotRateLimiter_GrantWaitAndCancel(t *testing.T) {
+	// 1. First call returns Granted=false with WaitMs=20, second call grants bot 777 with WaitMs=15.
+	fake := &fakeLeaseClient{
+		fn: func(call int32, _ []int64) (*pb.AcquireBotLeaseResponse, error) {
+			if call == 1 {
+				return &pb.AcquireBotLeaseResponse{Granted: false, WaitMs: 20}, nil
+			}
+			return &pb.AcquireBotLeaseResponse{Granted: true, BotId: 777, WaitMs: 15}, nil
+		},
 	}
 
-	// The next slot acquisition should block/wait because both bots (3 slots each) are full for the window
-	t.Log("Testing that next acquire blocks...")
+	limiter := NewRemoteBotRateLimiter(fake, "node-1", nil)
 	start := time.Now()
-	
-	// Set a small timeout context to ensure we don't hang forever if something is wrong
-	ctxTimeout, cancel := context.WithTimeout(ctx, 2*time.Second)
+	botID, err := limiter.AcquireUploadSlot(context.Background())
+	if err != nil {
+		t.Fatalf("AcquireUploadSlot failed: %v", err)
+	}
+	if botID != 777 {
+		t.Fatalf("botID = %d, want 777", botID)
+	}
+	if elapsed := time.Since(start); elapsed < 30*time.Millisecond {
+		t.Fatalf("expected wait >= 30ms, got %v", elapsed)
+	}
+
+	// 2. Context cancellation while waiting aborts promptly.
+	blockingFake := &fakeLeaseClient{
+		fn: func(_ int32, _ []int64) (*pb.AcquireBotLeaseResponse, error) {
+			return &pb.AcquireBotLeaseResponse{Granted: false, WaitMs: 5000}, nil
+		},
+	}
+	cancelLimiter := NewRemoteBotRateLimiter(blockingFake, "node-1", nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
 	defer cancel()
 
-	_, err = limiter.AcquireUploadSlot(ctxTimeout)
-	if err == nil {
-		t.Error("Expected acquisition to block and exceed context deadline")
-	} else {
-		t.Logf("Acquire blocked correctly: %v (took %v)", err, time.Since(start))
+	_, err = cancelLimiter.AcquireUploadSlot(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on cancel, got %v", err)
 	}
 }

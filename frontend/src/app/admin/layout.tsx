@@ -6,7 +6,7 @@ import { useI18n } from '@/providers/i18n-context';
 import { useRequireAuth } from '@/hooks/use-require-auth';
 import { useNavigation } from '@/components/molecules/navigation-loader';
 import { useAppNavigate } from '@/hooks/use-app-navigate';
-import AdminSidebar from './components/admin-sidebar';
+import AdminSidebar from '@/app/admin/components/admin-sidebar';
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const navigate = useAppNavigate();

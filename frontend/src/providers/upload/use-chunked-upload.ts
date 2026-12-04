@@ -58,6 +58,9 @@ export function useChunkedUpload({
     });
 
     const serverFileId = initRes.data.id;
+    const transferBaseUrl = typeof initRes.data?.transferBaseUrl === 'string'
+      ? initRes.data.transferBaseUrl.trim().replace(/\/+$/, '')
+      : '';
     updateItem(item.id, { serverFileId });
 
     const chunkProgress: number[] = new Array(totalChunks).fill(0);
@@ -91,13 +94,17 @@ export function useChunkedUpload({
       const abortController = new AbortController();
       controllers.push(abortController);
 
+      const chunkPath = `/transfer/upload/${serverFileId}/chunk/${chunkIndex}`;
+      const chunkUrl = transferBaseUrl ? `${transferBaseUrl}${chunkPath}` : chunkPath;
+
       for (let attempt = 0; ; attempt++) {
         try {
           await acquireUploadSlot();
           await api.post(
-            `/transfer/upload/${serverFileId}/chunk/${chunkIndex}`,
+            chunkUrl,
             chunkBlob,
             {
+              ...(transferBaseUrl ? { baseURL: '' } : {}),
               timeout: 0,
               skipRequestOverlay: true,
               headers: { 'Content-Type': 'application/octet-stream' },

@@ -9,12 +9,10 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -24,16 +22,21 @@ type Bot struct {
 	Username string
 }
 
-type TelegramClient struct {
-	apiRoot        string
-	chatID         string
-	mainBot        *Bot
-	bots           map[int64]*Bot
-	botList        []*Bot
-	botRateLimiter *BotRateLimiter
-	httpClient     *http.Client
+// BotUnauthorizedCallback is invoked asynchronously when Telegram rejects a bot with 401.
+type BotUnauthorizedCallback func(botID int64)
 
-	// Cache & Singleflight for file links
+type TelegramClient struct {
+	apiRoot string
+
+	mu            sync.RWMutex
+	chatID        string
+	mainBot       *Bot
+	bots          map[int64]*Bot
+	botList       []*Bot
+	onBotUnauthed BotUnauthorizedCallback
+
+	slotLimiter   UploadSlotLimiter
+	httpClient    *http.Client
 	fileLinkCache sync.Map // fileID -> CachedLink
 	sfGroup       singleflight.Group
 	semaphore     chan struct{}
@@ -77,69 +80,78 @@ type GetMeResult struct {
 	Username string `json:"username"`
 }
 
-func NewTelegramClient(apiRoot, chatID string, mainToken string, rdb *redis.Client, rateLimit int) *TelegramClient {
+func NewTelegramClient(apiRoot, chatID, mainToken string, limiter UploadSlotLimiter) *TelegramClient {
 	if apiRoot == "" {
 		apiRoot = "https://api.telegram.org"
 	}
+	if limiter == nil {
+		limiter = NewRemoteBotRateLimiter(nil, "", nil)
+	}
 
-	mainBot := &Bot{Token: mainToken}
+	var mainBot *Bot
+	if mainToken != "" {
+		mainBot = &Bot{Token: mainToken}
+	}
 
 	return &TelegramClient{
-		apiRoot:        apiRoot,
-		chatID:         chatID,
-		mainBot:        mainBot,
-		bots:           make(map[int64]*Bot),
-		botList:        []*Bot{},
-		botRateLimiter: NewBotRateLimiter(rdb, []int64{}, rateLimit),
+		apiRoot:     apiRoot,
+		chatID:      chatID,
+		mainBot:     mainBot,
+		bots:        make(map[int64]*Bot),
+		botList:     []*Bot{},
+		slotLimiter: limiter,
 		httpClient: &http.Client{
-			Timeout: 5 * time.Minute, // High timeout for large file uploads/downloads
+			Timeout: 5 * time.Minute,
 		},
-		semaphore: make(chan struct{}, 3), // SEMAPHORE_LIMIT = 3
+		semaphore: make(chan struct{}, 3),
 	}
+}
+
+func (c *TelegramClient) SetOnBotUnauthorized(cb BotUnauthorizedCallback) {
+	c.mu.Lock()
+	c.onBotUnauthed = cb
+	c.mu.Unlock()
 }
 
 func (c *TelegramClient) Init(ctx context.Context, extraTokens []string) error {
-	// Call getMe for mainBot
-	mainBotMe, err := c.getMe(ctx, c.mainBot.Token)
-	if err != nil {
-		return fmt.Errorf("failed to getMe for main bot: %w", err)
+	c.mu.RLock()
+	var mainToken string
+	if c.mainBot != nil {
+		mainToken = c.mainBot.Token
 	}
-	c.mainBot.ID = mainBotMe.ID
-	c.mainBot.Username = mainBotMe.Username
-	c.bots[mainBotMe.ID] = c.mainBot
-	c.botList = append(c.botList, c.mainBot)
+	chatID := c.chatID
+	c.mu.RUnlock()
 
-	// Call getMe for extra bots
-	for _, token := range extraTokens {
-		token = strings.TrimSpace(token)
-		if token == "" {
-			continue
-		}
-		botMe, err := c.getMe(ctx, token)
-		if err != nil {
-			return fmt.Errorf("failed to getMe for extra bot %s: %w", token[:10], err)
-		}
-		b := &Bot{
-			ID:       botMe.ID,
-			Token:    token,
-			Username: botMe.Username,
-		}
-		c.bots[botMe.ID] = b
-		c.botList = append(c.botList, b)
+	if mainToken == "" {
+		return errors.New("main bot token is empty")
 	}
 
-	// Build bot ID list for rate limiter
-	botIDs := make([]int64, len(c.botList))
-	for i, b := range c.botList {
-		botIDs[i] = b.ID
+	snaps := []BotSnapshot{{
+		Token:           mainToken,
+		IsMain:          true,
+		IsUploadEnabled: true,
+	}}
+	for _, tok := range extraTokens {
+		tok = strings.TrimSpace(tok)
+		if tok != "" {
+			snaps = append(snaps, BotSnapshot{Token: tok, IsUploadEnabled: true})
+		}
 	}
-	c.botRateLimiter.botIDs = botIDs
-
-	return nil
+	return c.ApplyBotSnapshot(ctx, chatID, snaps)
 }
 
 func (c *TelegramClient) BotCount() int {
-	return len(c.botList)
+	c.mu.RLock()
+	n := len(c.botList)
+	c.mu.RUnlock()
+	return n
+}
+
+func (c *TelegramClient) IsHealthy() bool {
+	c.mu.RLock()
+	ok := len(c.botList) > 0 && c.chatID != ""
+	c.mu.RUnlock()
+	return ok
 }
 
 func (c *TelegramClient) SemaphoreUsed() int {
@@ -150,9 +162,30 @@ func (c *TelegramClient) SemaphoreCapacity() int {
 	return cap(c.semaphore)
 }
 
+func (c *TelegramClient) getBot(botID int64) (*Bot, string) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if b, ok := c.bots[botID]; ok && b != nil {
+		return b, c.chatID
+	}
+	return c.mainBot, c.chatID
+}
+
+func (c *TelegramClient) notifyUnauthorized(botID int64) {
+	if botID == 0 {
+		return
+	}
+	c.mu.RLock()
+	cb := c.onBotUnauthed
+	c.mu.RUnlock()
+	if cb != nil {
+		go cb(botID)
+	}
+}
+
 func (c *TelegramClient) getMe(ctx context.Context, token string) (*GetMeResult, error) {
 	urlStr := fmt.Sprintf("%s/bot%s/getMe", c.apiRoot, token)
-	req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +200,6 @@ func (c *TelegramClient) getMe(ctx context.Context, token string) (*GetMeResult,
 	if err := json.NewDecoder(resp.Body).Decode(&tgResp); err != nil {
 		return nil, err
 	}
-
 	if !tgResp.OK {
 		return nil, fmt.Errorf("getMe failed: %s", tgResp.Description)
 	}
@@ -176,20 +208,17 @@ func (c *TelegramClient) getMe(ctx context.Context, token string) (*GetMeResult,
 	if err := json.Unmarshal(tgResp.Result, &me); err != nil {
 		return nil, err
 	}
-
 	return &me, nil
 }
 
-func (c *TelegramClient) withRetry(ctx context.Context, operation string, fn func() (*http.Response, error)) (*http.Response, error) {
+func (c *TelegramClient) withRetry(ctx context.Context, botID int64, fn func() (*http.Response, error)) (*http.Response, error) {
 	var lastErr error
 	maxRetries := 3
 	baseDelay := 1 * time.Second
 
 	for attempt := 0; attempt <= maxRetries; attempt++ {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		resp, err := fn()
@@ -198,35 +227,38 @@ func (c *TelegramClient) withRetry(ctx context.Context, operation string, fn fun
 				return resp, nil
 			}
 
-			// Read response to check description / error code
 			var tgResp TelegramResponse
 			bodyBytes, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			_ = json.Unmarshal(bodyBytes, &tgResp)
-
-			// Restore body reader just in case
 			resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+
+			if resp.StatusCode == http.StatusUnauthorized || tgResp.ErrorCode == http.StatusUnauthorized {
+				c.notifyUnauthorized(botID)
+				resp.Body.Close()
+				return resp, fmt.Errorf("telegram bot %d unauthorized: %s", botID, tgResp.Description)
+			}
 
 			isRetryable := false
 			var delay time.Duration
 
-			if resp.StatusCode == 429 {
+			if resp.StatusCode == http.StatusTooManyRequests {
 				isRetryable = true
 				if tgResp.Parameters != nil && tgResp.Parameters.RetryAfter > 0 {
 					delay = time.Duration(tgResp.Parameters.RetryAfter) * time.Second
 				} else {
 					delay = baseDelay * (1 << attempt)
 				}
-			} else if resp.StatusCode >= 500 {
-				isRetryable = true
-				delay = baseDelay * (1 << attempt)
-			} else if strings.Contains(strings.ToLower(tgResp.Description), "too many requests") {
+			} else if resp.StatusCode >= 500 || strings.Contains(strings.ToLower(tgResp.Description), "too many requests") {
 				isRetryable = true
 				delay = baseDelay * (1 << attempt)
 			}
 
 			if isRetryable && attempt < maxRetries {
-				time.Sleep(delay)
+				if err := sleepWithContext(ctx, delay); err != nil {
+					resp.Body.Close()
+					return nil, err
+				}
 				continue
 			}
 
@@ -236,7 +268,9 @@ func (c *TelegramClient) withRetry(ctx context.Context, operation string, fn fun
 
 		lastErr = err
 		if attempt < maxRetries {
-			time.Sleep(baseDelay * (1 << attempt))
+			if sErr := sleepWithContext(ctx, baseDelay*(1<<attempt)); sErr != nil {
+				return nil, sErr
+			}
 			continue
 		}
 	}
@@ -244,45 +278,50 @@ func (c *TelegramClient) withRetry(ctx context.Context, operation string, fn fun
 }
 
 func (c *TelegramClient) UploadFile(ctx context.Context, r io.Reader, filename string, size int64) (string, int, int64, error) {
-	// Acquire slot
-	botID, err := c.botRateLimiter.AcquireUploadSlot(ctx)
-	if err != nil {
-		return "", 0, 0, fmt.Errorf("failed to acquire upload slot: %w", err)
+	var excluded []int64
+	for tries := 0; tries < 3; tries++ {
+		botID, err := c.slotLimiter.AcquireUploadSlot(ctx, excluded...)
+		if err != nil {
+			return "", 0, 0, fmt.Errorf("failed to acquire upload slot: %w", err)
+		}
+
+		c.mu.RLock()
+		bot := c.bots[botID]
+		chatID := c.chatID
+		c.mu.RUnlock()
+
+		if bot == nil {
+			excluded = append(excluded, botID)
+			continue
+		}
+
+		fileID, messageID, err := c.sendDocument(ctx, bot, chatID, r, filename, size)
+		if err != nil {
+			return "", 0, 0, err
+		}
+		return fileID, messageID, bot.ID, nil
 	}
-
-	bot := c.bots[botID]
-
-	// Call sendDocument
-	fileID, messageID, err := c.sendDocument(ctx, bot, r, filename, size)
-	if err != nil {
-		return "", 0, 0, err
-	}
-
-	return fileID, messageID, botID, nil
+	return "", 0, 0, errors.New("no matching local bot configured for leased botId")
 }
 
-func (c *TelegramClient) sendDocument(ctx context.Context, bot *Bot, r io.Reader, filename string, size int64) (string, int, error) {
-	// Prepare pipe for multipart streaming
+func (c *TelegramClient) sendDocument(ctx context.Context, bot *Bot, chatID string, r io.Reader, filename string, _ int64) (string, int, error) {
 	bodyReader, bodyWriter := io.Pipe()
 	mw := multipart.NewWriter(bodyWriter)
-
 	errChan := make(chan error, 1)
 
 	go func() {
 		defer bodyWriter.Close()
 		defer mw.Close()
 
-		if err := mw.WriteField("chat_id", c.chatID); err != nil {
+		if err := mw.WriteField("chat_id", chatID); err != nil {
 			errChan <- err
 			return
 		}
-
 		fw, err := mw.CreateFormFile("document", filename)
 		if err != nil {
 			errChan <- err
 			return
 		}
-
 		if _, err := io.Copy(fw, r); err != nil {
 			errChan <- err
 			return
@@ -291,11 +330,10 @@ func (c *TelegramClient) sendDocument(ctx context.Context, bot *Bot, r io.Reader
 	}()
 
 	urlStr := fmt.Sprintf("%s/bot%s/sendDocument", c.apiRoot, bot.Token)
-
-	resp, err := c.withRetry(ctx, "sendDocument", func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, "POST", urlStr, bodyReader)
-		if err != nil {
-			return nil, err
+	resp, err := c.withRetry(ctx, bot.ID, func() (*http.Response, error) {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, bodyReader)
+		if reqErr != nil {
+			return nil, reqErr
 		}
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		return c.httpClient.Do(req)
@@ -308,7 +346,6 @@ func (c *TelegramClient) sendDocument(ctx context.Context, bot *Bot, r io.Reader
 		}
 		return "", 0, fmt.Errorf("failed to write multipart payload: %w", writeErr)
 	}
-
 	if err != nil {
 		return "", 0, err
 	}
@@ -318,7 +355,6 @@ func (c *TelegramClient) sendDocument(ctx context.Context, bot *Bot, r io.Reader
 	if err := json.NewDecoder(resp.Body).Decode(&tgResp); err != nil {
 		return "", 0, err
 	}
-
 	if !tgResp.OK {
 		return "", 0, fmt.Errorf("telegram sendDocument failed: %s", tgResp.Description)
 	}
@@ -327,185 +363,8 @@ func (c *TelegramClient) sendDocument(ctx context.Context, bot *Bot, r io.Reader
 	if err := json.Unmarshal(tgResp.Result, &msg); err != nil {
 		return "", 0, err
 	}
-
 	if msg.Document == nil {
 		return "", 0, errors.New("telegram bot API did not return a valid document object")
 	}
-
 	return msg.Document.FileID, msg.MessageID, nil
-}
-
-func (c *TelegramClient) GetFileLink(ctx context.Context, fileID string, botID int64) (string, error) {
-	// 1. Check cache
-	if val, ok := c.fileLinkCache.Load(fileID); ok {
-		cached := val.(CachedLink)
-		if time.Now().Before(cached.ExpiryAt) {
-			return cached.URL, nil
-		}
-	}
-
-	// 2. Singleflight group call
-	linkInterface, err, _ := c.sfGroup.Do(fileID, func() (interface{}, error) {
-		// Acquire semaphore
-		select {
-		case c.semaphore <- struct{}{}:
-			defer func() { <-c.semaphore }()
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-
-		// Double check cache after semaphore
-		if val, ok := c.fileLinkCache.Load(fileID); ok {
-			cached := val.(CachedLink)
-			if time.Now().Before(cached.ExpiryAt) {
-				return cached.URL, nil
-			}
-		}
-
-		// Query Telegram API
-		link, err := c.resolveFileLink(ctx, fileID, botID)
-		if err != nil {
-			return "", err
-		}
-
-		// Cache it
-		c.fileLinkCache.Store(fileID, CachedLink{
-			URL:      link,
-			ExpiryAt: time.Now().Add(50 * time.Minute),
-		})
-
-		return link, nil
-	})
-
-	if err != nil {
-		return "", err
-	}
-	return linkInterface.(string), nil
-}
-
-func (c *TelegramClient) resolveFileLink(ctx context.Context, fileID string, botID int64) (string, error) {
-	bot := c.mainBot
-	if b, ok := c.bots[botID]; ok {
-		bot = b
-	}
-
-	urlStr := fmt.Sprintf("%s/bot%s/getFile?file_id=%s", c.apiRoot, bot.Token, url.QueryEscape(fileID))
-
-	resp, err := c.withRetry(ctx, "getFile", func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, "GET", urlStr, nil)
-		if err != nil {
-			return nil, err
-		}
-		return c.httpClient.Do(req)
-	})
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-
-	var tgResp TelegramResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tgResp); err != nil {
-		return "", err
-	}
-
-	if !tgResp.OK {
-		return "", fmt.Errorf("telegram getFile failed: %s", tgResp.Description)
-	}
-
-	var fileResult FileResult
-	if err := json.Unmarshal(tgResp.Result, &fileResult); err != nil {
-		return "", err
-	}
-
-	downloadURL := fmt.Sprintf("%s/file/bot%s/%s", c.apiRoot, bot.Token, fileResult.FilePath)
-	return downloadURL, nil
-}
-
-func (c *TelegramClient) DeleteMessage(ctx context.Context, messageID int, botID int64) error {
-	bot := c.mainBot
-	if b, ok := c.bots[botID]; ok {
-		bot = b
-	}
-
-	urlStr := fmt.Sprintf("%s/bot%s/deleteMessage", c.apiRoot, bot.Token)
-
-	payload := map[string]interface{}{
-		"chat_id":    c.chatID,
-		"message_id": messageID,
-	}
-	bodyBytes, _ := json.Marshal(payload)
-
-	resp, err := c.withRetry(ctx, "deleteMessage", func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, "POST", urlStr, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		return c.httpClient.Do(req)
-	})
-
-	if err != nil {
-		errMsg := err.Error()
-		if strings.Contains(errMsg, "message can't be deleted") ||
-			strings.Contains(errMsg, "message to delete not found") ||
-			strings.Contains(errMsg, "message identifier is not specified") {
-			return nil
-		}
-		return err
-	}
-	resp.Body.Close()
-
-	return nil
-}
-
-func (c *TelegramClient) RecoverFileID(ctx context.Context, telegramMessageID int) (string, int64, error) {
-	bot := c.mainBot
-	urlStr := fmt.Sprintf("%s/bot%s/forwardMessage", c.apiRoot, bot.Token)
-
-	payload := map[string]interface{}{
-		"chat_id":              c.chatID,
-		"from_chat_id":         c.chatID,
-		"message_id":           telegramMessageID,
-		"disable_notification": true,
-	}
-	bodyBytes, _ := json.Marshal(payload)
-
-	resp, err := c.withRetry(ctx, "forwardMessage", func() (*http.Response, error) {
-		req, err := http.NewRequestWithContext(ctx, "POST", urlStr, bytes.NewReader(bodyBytes))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		return c.httpClient.Do(req)
-	})
-	if err != nil {
-		return "", 0, fmt.Errorf("failed to forward message during recovery: %w", err)
-	}
-	defer resp.Body.Close()
-
-	var tgResp TelegramResponse
-	if err := json.NewDecoder(resp.Body).Decode(&tgResp); err != nil {
-		return "", 0, err
-	}
-
-	if !tgResp.OK {
-		return "", 0, fmt.Errorf("telegram forwardMessage failed: %s", tgResp.Description)
-	}
-
-	var msg Message
-	if err := json.Unmarshal(tgResp.Result, &msg); err != nil {
-		return "", 0, err
-	}
-
-	if msg.Document == nil {
-		return "", 0, errors.New("recovered message has no document")
-	}
-
-	go func() {
-		ctxDel, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_ = c.DeleteMessage(ctxDel, msg.MessageID, bot.ID)
-	}()
-
-	return msg.Document.FileID, bot.ID, nil
 }

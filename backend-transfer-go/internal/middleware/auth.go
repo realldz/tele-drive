@@ -26,30 +26,26 @@ type JWTClaims struct {
 }
 
 func ParseJWT(tokenStr string, secret string) (*JWTClaims, error) {
+	if secret == "" {
+		return nil, errors.New("JWT secret not configured")
+	}
 	parts := strings.Split(tokenStr, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("invalid token format")
 	}
 
-	// Base64Url decode helper
 	decodeBase64Url := func(s string) ([]byte, error) {
-		// Try JWT-standard base64url first (no padding, no trim needed)
 		if b, err := base64.RawURLEncoding.DecodeString(s); err == nil {
 			return b, nil
 		}
-		// Fallback: trim trailing _ padding chars, pad if needed, try variants
 		s = strings.TrimRight(s, "_")
 		if l := len(s) % 4; l > 0 {
 			s += strings.Repeat("=", 4-l)
 		}
-		// Try standard url
-		b, err := base64.URLEncoding.DecodeString(s)
-		if err == nil {
+		if b, err := base64.URLEncoding.DecodeString(s); err == nil {
 			return b, nil
 		}
-		// Try raw std
-		b, err = base64.RawStdEncoding.DecodeString(s)
-		if err == nil {
+		if b, err := base64.RawStdEncoding.DecodeString(s); err == nil {
 			return b, nil
 		}
 		return base64.StdEncoding.DecodeString(s)
@@ -64,7 +60,6 @@ func ParseJWT(tokenStr string, secret string) (*JWTClaims, error) {
 	if err := json.Unmarshal(headerBytes, &jwtHeader); err != nil {
 		return nil, errors.New("invalid token header format")
 	}
-
 	if jwtHeader.Alg != "HS256" {
 		return nil, errors.New("unsupported JWT algorithm: " + jwtHeader.Alg)
 	}
@@ -73,7 +68,6 @@ func ParseJWT(tokenStr string, secret string) (*JWTClaims, error) {
 	payloadSegment := parts[1]
 	signatureSegment := parts[2]
 
-	// Verify signature
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(headerSegment + "." + payloadSegment))
 	expectedSig := mac.Sum(nil)
@@ -82,7 +76,6 @@ func ParseJWT(tokenStr string, secret string) (*JWTClaims, error) {
 	if err != nil {
 		return nil, err
 	}
-
 	if !hmac.Equal(sig, expectedSig) {
 		return nil, errors.New("signature verification failed")
 	}
@@ -96,24 +89,31 @@ func ParseJWT(tokenStr string, secret string) (*JWTClaims, error) {
 	if err := json.Unmarshal(payloadBytes, &claims); err != nil {
 		return nil, err
 	}
-
 	if claims.Exp > 0 && time.Now().Unix() > claims.Exp {
 		return nil, errors.New("token expired")
 	}
-
 	return &claims, nil
 }
 
-// JWTMiddleware requires valid JWT
+// JWTMiddleware requires a valid HS256 JWT using a static secret.
 func JWTMiddleware(jwtSecret string) echo.MiddlewareFunc {
+	return DynamicJWTMiddleware(func() string { return jwtSecret })
+}
+
+// DynamicJWTMiddleware requires a valid HS256 JWT using a live secret getter
+// (hot-reloaded from Core ConfigSnapshot).
+func DynamicJWTMiddleware(secretFn func() string) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			token := extractToken(c)
-			if token == "" {
+			tok := extractToken(c)
+			if tok == "" {
 				return c.JSON(http.StatusUnauthorized, map[string]string{"message": "Unauthorized"})
 			}
-
-			claims, err := ParseJWT(token, jwtSecret)
+			secret := ""
+			if secretFn != nil {
+				secret = secretFn()
+			}
+			claims, err := ParseJWT(tok, secret)
 			if err != nil {
 				return c.JSON(http.StatusUnauthorized, map[string]string{"message": "Unauthorized: " + err.Error()})
 			}
@@ -126,14 +126,18 @@ func JWTMiddleware(jwtSecret string) echo.MiddlewareFunc {
 	}
 }
 
-// OptionalJWTMiddleware parses JWT if present, otherwise continues
+// OptionalJWTMiddleware parses a JWT if present using a static secret.
 func OptionalJWTMiddleware(jwtSecret string) echo.MiddlewareFunc {
+	return DynamicOptionalJWTMiddleware(func() string { return jwtSecret })
+}
+
+// DynamicOptionalJWTMiddleware parses a JWT if present using a live secret getter.
+func DynamicOptionalJWTMiddleware(secretFn func() string) echo.MiddlewareFunc {
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
 		return func(c echo.Context) error {
-			token := extractToken(c)
-			if token != "" {
-				claims, err := ParseJWT(token, jwtSecret)
-				if err == nil {
+			tok := extractToken(c)
+			if tok != "" && secretFn != nil {
+				if claims, err := ParseJWT(tok, secretFn()); err == nil {
 					c.Set("userId", claims.Sub)
 					c.Set("username", claims.Username)
 					c.Set("role", claims.Role)

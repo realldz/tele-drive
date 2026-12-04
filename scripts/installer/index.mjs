@@ -9,7 +9,7 @@ import { stdin, stdout } from 'node:process';
 
 import { parseArgs } from './lib/args.mjs';
 import { fieldsFor, validateValues, deriveValues } from './lib/env-schema.mjs';
-import { ensureRedisPassword, ensurePostgresPassword } from './lib/secrets.mjs';
+import { ensureRedisPassword, ensurePostgresPassword, ensureBootstrapToken } from './lib/secrets.mjs';
 import { parseEnv, getValue, renderEnv } from './lib/env-file.mjs';
 import { buildPlan } from './lib/plan.mjs';
 import { promptTopology, promptScale, promptFields } from './lib/prompts.mjs';
@@ -63,13 +63,9 @@ async function main() {
     if (v !== undefined) currentValues[f.key] = v;
   }
 
-  // CLI overrides win over whatever the env files currently hold, so
-  // `--image-tag=1.2.3` both prefills the interactive prompt and pins the
-  // non-interactive write.
   if (args.imageTag !== null) currentValues.TELE_DRIVE_IMAGE_TAG = args.imageTag;
   if (args.imagePrefix !== null) currentValues.TELE_DRIVE_IMAGE_PREFIX = args.imagePrefix;
 
-  // Collect.
   let values;
   if (args.interactive) {
     values = await promptFields(rl, fields, currentValues);
@@ -78,13 +74,12 @@ async function main() {
   }
   if (rl) rl.close();
 
-  // Idempotent secrets. Only topologies that actually carry the field generate
-  // one — injecting REDIS_PASSWORD into .env.db would just be noise.
+  // Idempotent secrets.
   const hasField = (key) => fields.some((f) => f.key === key);
   if (hasField('REDIS_PASSWORD')) values.REDIS_PASSWORD = ensureRedisPassword(values.REDIS_PASSWORD);
-  // The db host OWNS the Postgres password, so it may generate one. A core host
-  // pointing at it must use that same value: a blank one is a validation error
-  // below, never silently regenerated (that would not match the db host).
+  if (hasField('LOCAL_NODE_BOOTSTRAP_TOKEN')) {
+    values.LOCAL_NODE_BOOTSTRAP_TOKEN = ensureBootstrapToken(values.LOCAL_NODE_BOOTSTRAP_TOKEN);
+  }
   if (topology === 'db') values.POSTGRES_PASSWORD = ensurePostgresPassword(values.POSTGRES_PASSWORD);
 
   // Validate — on failure write NOTHING.
@@ -93,14 +88,11 @@ async function main() {
     die(`Validation failed — no files written:\n  ${errors.join('\n  ')}`, 1);
   }
 
-  // Computed values (today: DATABASE_URL for a core host that points at a
-  // db-only host) ride the same atomic per-file write as the prompted ones.
   const derived = deriveValues(topology, values);
   const derivedByFile = {};
   for (const d of derived) (derivedByFile[d.file] ??= {})[d.key] = d.value;
   const filesToWrite = [...new Set([...targetFiles, ...derived.map((d) => d.file)])];
 
-  // Group updates per file and write atomically.
   const envFilesWritten = [];
   for (const file of filesToWrite) {
     const updates = {};
@@ -114,7 +106,6 @@ async function main() {
     envFilesWritten.push(file);
   }
 
-  // Emit the plan for bash.
   const plan = buildPlan({
     topology, scale,
     source: args.source,
@@ -122,8 +113,6 @@ async function main() {
     imagePrefix: values.TELE_DRIVE_IMAGE_PREFIX ?? args.imagePrefix ?? '',
     envFilesWritten,
     externalDb: topology === 'core' && Boolean(values.DB_HOST),
-    // Where the DB lives, per role: the core host dials DB_HOST, the db host IS
-    // DB_PRIVATE_IP. install.sh prints it back to the operator.
     dbHost: topology === 'db' ? (values.DB_PRIVATE_IP ?? '') : (values.DB_HOST ?? ''),
   });
   atomicWrite('.installer-plan.json', JSON.stringify(plan, null, 2) + '\n');
@@ -139,14 +128,16 @@ async function main() {
     console.log('\n[image] Building all images on this host (--build). No GHCR pull.');
   }
 
-  if (topology === 'core' || topology === 'go') {
-    console.log('\n[multi-host] Copy these to the OTHER host and keep them identical:');
-    console.log('  - certs/grpc/*  (gRPC mTLS trust)');
-    console.log('  - REDIS_PASSWORD (must match between core and go)');
+  if (topology === 'core') {
+    console.log('\n[core] Pure Control Plane configured (no shared NFS, Redis port, or gRPC certs required).');
+    console.log('  After booting Core, open Admin -> Transfer Nodes (/admin/nodes) to create NODE_TOKENs for 1..N Transfer Node VPS hosts.');
+  }
+  if (topology === 'go') {
+    console.log('\n[transfer-node] Standalone Transfer Node configured (.env.transfer only).');
+    console.log('  Dials outbound via CORE_TUNNEL_URL with NODE_TOKEN and pulls secrets/bot pool dynamically from Core.');
   }
   if (topology === 'scale') {
-    console.log(`\n[scale] Booting ${scale} backend-transfer replicas. Each gets a unique INSTANCE_ID from its container hostname.`);
-    console.log('  If hosts ever share a hostname, set INSTANCE_ID explicitly (see docs/horizontal-scaling/multi-instance-monitoring.md).');
+    console.log(`\n[scale] Booting ${scale} local backend-transfer replicas connected over ws://backend-core:3001/v1/internal/node-tunnel.`);
   }
   if (topology === 'db') {
     const dbPort = values.DB_PORT || '5432';

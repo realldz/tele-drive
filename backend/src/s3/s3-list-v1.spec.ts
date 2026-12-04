@@ -16,11 +16,6 @@ describe('ListObjects V1 pagination', () => {
       {} as never,
       {} as never,
       {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
     );
     const res = {
       status: jest.fn().mockReturnThis(),
@@ -63,11 +58,6 @@ it.each(['versions', 'uploads', 'location', 'versioning'])(
     const list = jest.spyOn(service, 'listObjects');
     const controller = new S3Controller(
       service,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
-      {} as never,
       {} as never,
       {} as never,
       {} as never,

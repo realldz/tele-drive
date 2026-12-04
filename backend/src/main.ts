@@ -3,8 +3,11 @@ import { bootstrapNestApp } from './bootstrap';
 
 async function bootstrap() {
   await bootstrapNestApp(AppModule, {
-    appName: 'Application',
+    appName: 'Core Control Plane API',
+    port: process.env.CORE_PORT ?? process.env.PORT ?? 3001,
     enableS3RawBodyRouting: true,
+    enableCoreGrpc: true,
   });
 }
-bootstrap();
+
+void bootstrap();

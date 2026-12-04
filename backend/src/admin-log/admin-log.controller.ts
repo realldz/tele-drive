@@ -9,12 +9,17 @@ export class AdminLogController {
   constructor(private readonly adminLogService: AdminLogService) {}
 
   @Get('files')
-  listFiles() {
-    return this.adminLogService.listLogFiles();
+  listFiles(@Query('nodeId') nodeId?: string) {
+    return this.adminLogService.listLogFiles(nodeId);
   }
 
   @Get('read')
   readLogs(@Query() query: ReadLogQueryDto) {
+    return this.adminLogService.readLogFile(query);
+  }
+
+  @Get()
+  readLogsRoot(@Query() query: ReadLogQueryDto) {
     return this.adminLogService.readLogFile(query);
   }
 }
