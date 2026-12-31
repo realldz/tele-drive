@@ -20,6 +20,9 @@
 # `pull` (or `up -d --pull always`) to guarantee the published image wins.
 
 services:
+  telegram-bot-api:
+    image: ${TELE_DRIVE_IMAGE_PREFIX:-ghcr.io/realldz/tele-drive}-telegram-bot-api:${TELE_DRIVE_IMAGE_TAG:-latest}
+
   nginx:
     image: ${TELE_DRIVE_IMAGE_PREFIX:-ghcr.io/realldz/tele-drive}-nginx:${TELE_DRIVE_IMAGE_TAG:-latest}
 

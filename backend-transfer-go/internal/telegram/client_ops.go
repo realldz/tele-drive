@@ -8,54 +8,94 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 )
 
+func (c *TelegramClient) InvalidateFileLink(fileID string) {
+	c.fileLinkCache.Delete(fileID)
+}
+
 func (c *TelegramClient) GetFileLink(ctx context.Context, fileID string, botID int64) (string, error) {
+	target, err := c.ResolveFileTarget(ctx, fileID, botID)
+	if err != nil {
+		return "", err
+	}
+	return target.URL, nil
+}
+
+func (c *TelegramClient) ResolveFileTarget(ctx context.Context, fileID string, botID int64) (FileTarget, error) {
 	if val, ok := c.fileLinkCache.Load(fileID); ok {
 		cached := val.(CachedLink)
 		if time.Now().Before(cached.ExpiryAt) {
-			return cached.URL, nil
+			return c.buildFileTarget(fileID, cached), nil
 		}
 	}
 
-	linkInterface, err, _ := c.sfGroup.Do(fileID, func() (any, error) {
+	cachedInterface, err, _ := c.sfGroup.Do(fileID, func() (any, error) {
 		select {
 		case c.semaphore <- struct{}{}:
 			defer func() { <-c.semaphore }()
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return CachedLink{}, ctx.Err()
 		}
 
 		if val, ok := c.fileLinkCache.Load(fileID); ok {
 			cached := val.(CachedLink)
 			if time.Now().Before(cached.ExpiryAt) {
-				return cached.URL, nil
+				return cached, nil
 			}
 		}
 
-		link, err := c.resolveFileLink(ctx, fileID, botID)
+		link, filePath, err := c.resolveFileLink(ctx, fileID, botID)
 		if err != nil {
-			return "", err
+			return CachedLink{}, err
 		}
 
-		c.fileLinkCache.Store(fileID, CachedLink{
+		entry := CachedLink{
 			URL:      link,
+			FilePath: filePath,
 			ExpiryAt: time.Now().Add(50 * time.Minute),
-		})
-		return link, nil
+		}
+		c.fileLinkCache.Store(fileID, entry)
+		return entry, nil
 	})
 	if err != nil {
-		return "", err
+		return FileTarget{}, err
 	}
-	return linkInterface.(string), nil
+	return c.buildFileTarget(fileID, cachedInterface.(CachedLink)), nil
 }
 
-func (c *TelegramClient) resolveFileLink(ctx context.Context, fileID string, botID int64) (string, error) {
+func (c *TelegramClient) buildFileTarget(fileID string, cached CachedLink) FileTarget {
+	target := FileTarget{
+		URL:      cached.URL,
+		FilePath: cached.FilePath,
+	}
+
+	c.mu.RLock()
+	localDataDir := c.localDataDir
+	logger := c.logger
+	c.mu.RUnlock()
+
+	if localDataDir != "" && c.isLocalAPIRoot() && cached.FilePath != "" {
+		if validLocal, ok := ResolveValidatedLocalPath(localDataDir, cached.FilePath); ok {
+			target.LocalPath = validLocal
+		} else if looksLikeUnexpectedLocalPath(cached.FilePath) && logger != nil {
+			logger.Warn("telegram.local_read.invalid_file_path_rejected",
+				"fileId", fileID,
+				"filePath", cached.FilePath,
+				"localDataDir", localDataDir,
+			)
+		}
+	}
+	return target
+}
+
+func (c *TelegramClient) resolveFileLink(ctx context.Context, fileID string, botID int64) (string, string, error) {
 	bot, _ := c.getBot(botID)
 	if bot == nil {
-		return "", errors.New("no telegram bot configured")
+		return "", "", errors.New("no telegram bot configured")
 	}
 
 	urlStr := fmt.Sprintf("%s/bot%s/getFile?file_id=%s", c.apiRoot, bot.Token, url.QueryEscape(fileID))
@@ -67,23 +107,24 @@ func (c *TelegramClient) resolveFileLink(ctx context.Context, fileID string, bot
 		return c.httpClient.Do(req)
 	})
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer resp.Body.Close()
 
 	var tgResp TelegramResponse
 	if err := json.NewDecoder(resp.Body).Decode(&tgResp); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if !tgResp.OK {
-		return "", fmt.Errorf("telegram getFile failed: %s", tgResp.Description)
+		return "", "", fmt.Errorf("telegram getFile failed: %s", tgResp.Description)
 	}
 
 	var fileResult FileResult
 	if err := json.Unmarshal(tgResp.Result, &fileResult); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return fmt.Sprintf("%s/file/bot%s/%s", c.apiRoot, bot.Token, fileResult.FilePath), nil
+	relURLPath := strings.TrimPrefix(filepath.ToSlash(fileResult.FilePath), "/")
+	return fmt.Sprintf("%s/file/bot%s/%s", c.apiRoot, bot.Token, relURLPath), fileResult.FilePath, nil
 }
 
 func (c *TelegramClient) DeleteMessage(ctx context.Context, messageID int, botID int64) error {

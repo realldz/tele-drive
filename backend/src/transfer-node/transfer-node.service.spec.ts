@@ -216,8 +216,44 @@ describe('TransferNodeService', () => {
       'wss://drive.example.com/api/v1/internal/node-tunnel',
     );
     expect(created.composeSnippet).toContain(
+      'ghcr.io/realldz/tele-drive-telegram-bot-api:latest',
+    );
+    expect(created.composeSnippet).toContain('TELEGRAM_VERBOSITY: "1"');
+    expect(created.composeSnippet).toContain(
       'ghcr.io/realldz/tele-drive-backend-transfer-go:latest',
     );
+    expect(created.composeSnippet).toContain(
+      'TELEGRAM_API_ROOT: "http://telegram-bot-api:8081"',
+    );
+    expect(created.composeSnippet).toContain(
+      'TELEGRAM_LOCAL_DATA_DIR: "/var/lib/telegram-bot-api"',
+    );
+    expect(created.composeSnippet).toContain(
+      'TELEGRAM_LOCAL_STAGE_RAM_DIR: "/var/lib/telegram-stage-ram"',
+    );
+    expect(created.composeSnippet).toContain(
+      'TELEGRAM_LOCAL_STAGE_RAM_MAX_MB: "0"',
+    );
+    expect(created.composeSnippet).toContain(
+      'TELEGRAM_LOCAL_STAGE_RAM_MIN_FREE_MB: "256"',
+    );
+    expect(created.composeSnippet).toContain(
+      'TELEGRAM_LOCAL_STAGE_DISK_DIR: "/data/upload-buffer/.tg-stage"',
+    );
+    expect(created.composeSnippet).toContain(
+      '- telegram-stage-ram:/var/lib/telegram-stage-ram:ro',
+    );
+    expect(created.composeSnippet).toContain(
+      '- upload-buffer:/data/upload-buffer:ro',
+    );
+    expect(created.composeSnippet).toContain(
+      '- telegram-data:/var/lib/telegram-bot-api:ro',
+    );
+    expect(created.composeSnippet).toContain(
+      '- telegram-stage-ram:/var/lib/telegram-stage-ram',
+    );
+    expect(created.composeSnippet).toContain('o: size=50%,mode=0755');
+    expect(created.composeSnippet).not.toContain('nginx-fastpath');
     expect(created.composeSnippet).toContain(
       'PUBLIC_URL: "https://sg1.dl.example.com"',
     );
@@ -225,6 +261,19 @@ describe('TransferNodeService', () => {
     expect(created.composeSnippet).not.toContain('/etc/nginx/ssl:ro');
     expect(created.composeSnippet).toContain('S3_DOMAIN: ""');
     expect(created.dockerRunCommand).toContain(created.rawToken);
+    expect(created.dockerRunCommand).toContain(
+      'TELEGRAM_API_ROOT="http://telegram-bot-api:8081"',
+    );
+    expect(created.dockerRunCommand).toContain(
+      'TELEGRAM_LOCAL_DATA_DIR="/var/lib/telegram-bot-api"',
+    );
+    expect(created.dockerRunCommand).toContain(
+      'TELEGRAM_LOCAL_STAGE_DISK_DIR="/data/upload-buffer/.tg-stage"',
+    );
+    expect(created.dockerRunCommand).toContain(
+      '-v tele-drive-telegram-data:/var/lib/telegram-bot-api:ro',
+    );
+    expect(created.dockerRunCommand).not.toContain('nginx-fastpath');
     expect(created.dockerRunCommand).toContain(
       'ghcr.io/realldz/tele-drive-backend-transfer-go:latest',
     );

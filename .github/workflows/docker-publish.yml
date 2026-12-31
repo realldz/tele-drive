@@ -8,8 +8,9 @@ name: Build & Push Docker Images
 #   ghcr.io/<owner>/tele-drive-frontend              Next.js standalone frontend
 #   ghcr.io/<owner>/tele-drive-nginx                 mono (all-in-one) edge nginx
 #   ghcr.io/<owner>/tele-drive-nginx-edge            control-plane host edge nginx
-#   ghcr.io/<owner>/tele-drive-nginx-fastpath        Go-host Telegram fast-path nginx (:8088)
+#   ghcr.io/<owner>/tele-drive-nginx-fastpath        legacy Go-host Telegram fast-path nginx (:8088)
 #   ghcr.io/<owner>/tele-drive-nginx-transfer-public Go-host public data-plane nginx
+#   ghcr.io/<owner>/tele-drive-telegram-bot-api      Telegram Local Bot API (mimalloc preload)
 #
 # Triggers:
 #   - push to master          -> build + push (tags: master, latest, sha-<short>)
@@ -31,6 +32,7 @@ on:
       - "backend-transfer-go/**"
       - "frontend/**"
       - "nginx/**"
+      - "telegram-bot-api/**"
       - "docker-compose*.yml"
       - ".github/workflows/docker-publish.yml"
   workflow_dispatch:
@@ -122,11 +124,15 @@ jobs:
           - name: nginx-fastpath
             context: ./nginx
             dockerfile: ./nginx/Dockerfile.fastpath
-            description: Tele-Drive Telegram fast-path nginx (:8088, Go host, internal only)
+            description: Tele-Drive Telegram fast-path nginx (:8088, legacy Transfer Node compatibility)
           - name: nginx-transfer-public
             context: ./nginx
             dockerfile: ./nginx/Dockerfile.transfer-public
             description: Tele-Drive public data-plane nginx (Go host, standalone transfer domain)
+          - name: telegram-bot-api
+            context: ./telegram-bot-api
+            dockerfile: ./telegram-bot-api/Dockerfile
+            description: Tele-Drive Telegram Local Bot API (mimalloc preload)
     steps:
       - name: Checkout
         uses: actions/checkout@v7

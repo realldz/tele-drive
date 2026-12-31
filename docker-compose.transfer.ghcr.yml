@@ -14,11 +14,11 @@
 # (docker-compose.core.ghcr.yml).
 
 services:
+  telegram-bot-api:
+    image: ${TELE_DRIVE_IMAGE_PREFIX:-ghcr.io/realldz/tele-drive}-telegram-bot-api:${TELE_DRIVE_IMAGE_TAG:-latest}
+
   backend-transfer:
     image: ${TELE_DRIVE_IMAGE_PREFIX:-ghcr.io/realldz/tele-drive}-backend-transfer-go:${TELE_DRIVE_IMAGE_TAG:-latest}
-
-  nginx-fastpath:
-    image: ${TELE_DRIVE_IMAGE_PREFIX:-ghcr.io/realldz/tele-drive}-nginx-fastpath:${TELE_DRIVE_IMAGE_TAG:-latest}
 
   nginx-public:
     image: ${TELE_DRIVE_IMAGE_PREFIX:-ghcr.io/realldz/tele-drive}-nginx-transfer-public:${TELE_DRIVE_IMAGE_TAG:-latest}

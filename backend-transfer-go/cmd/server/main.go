@@ -128,6 +128,13 @@ func main() {
 	hostname, _ := os.Hostname()
 	botLimiter := telegram.NewRemoteBotRateLimiter(coreClient, hostname, log)
 	tgClient := telegram.NewTelegramClient(cfg.TelegramAPIRoot, cfg.TelegramChatID, cfg.TelegramBotToken, botLimiter)
+	localStager := telegram.NewLocalUploadStager(telegram.LocalStageOptions{
+		RamDir:       cfg.TelegramStageRamDir,
+		RamMaxMb:     cfg.TelegramStageRamMaxMb,
+		RamMinFreeMb: cfg.TelegramStageRamMinFreeMb,
+		DiskDir:      cfg.TelegramStageDiskDir,
+	}, log)
+	tgClient.SetLocalIO(localStager, cfg.TelegramLocalDataDir, log)
 	tgClient.SetOnBotUnauthorized(func(botID int64) {
 		log.Warn("Telegram bot returned 401 Unauthorized, reporting to Core", "botId", botID)
 		_ = coreClient.ReportBotUnauthorized(context.Background(), botID)

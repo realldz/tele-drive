@@ -2,31 +2,98 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 
 	pb "github.com/realldz/tele-drive/backend-transfer-go/internal/grpc/proto"
 )
 
-func (d *Downloader) resolveFileLink(ctx context.Context, fileID string, botID int64, msgID *int, _ *string) (string, error) {
-	link, err := d.telegramClient.GetFileLink(ctx, fileID, botID)
+func (d *Downloader) resolveFileTarget(ctx context.Context, fileID string, botID int64, msgID *int, _ *string) (FileTarget, string, int64, error) {
+	target, err := d.telegramClient.ResolveFileTarget(ctx, fileID, botID)
 	if err == nil {
-		return link, nil
+		return target, fileID, botID, nil
 	}
 	if msgID == nil {
-		return "", fmt.Errorf("bot %d unavailable and no messageID for recovery: %w", botID, err)
+		return FileTarget{}, "", 0, fmt.Errorf("bot %d unavailable and no messageID for recovery: %w", botID, err)
 	}
 
 	newFileID, newBotID, err := d.telegramClient.RecoverFileID(ctx, *msgID)
 	if err != nil {
-		return "", fmt.Errorf("failed to recover fileID: %w", err)
+		return FileTarget{}, "", 0, fmt.Errorf("failed to recover fileID: %w", err)
 	}
 
-	d.logger.Warn("FileID recovery occurred, database update skipped", "newFileID", newFileID, "newBotID", newBotID)
-	return d.telegramClient.GetFileLink(ctx, newFileID, newBotID)
+	if d.logger != nil {
+		d.logger.Warn("FileID recovery occurred, database update skipped", "newFileID", newFileID, "newBotID", newBotID)
+	}
+	refreshed, err := d.telegramClient.ResolveFileTarget(ctx, newFileID, newBotID)
+	if err != nil {
+		return FileTarget{}, "", 0, err
+	}
+	return refreshed, newFileID, newBotID, nil
+}
+
+func (d *Downloader) openStreamRange(ctx context.Context, fileID string, botID int64, msgID *int, chunkRef *string, start, end int64) (io.ReadCloser, error) {
+	target, effFileID, effBotID, err := d.resolveFileTarget(ctx, fileID, botID, msgID, chunkRef)
+	if err != nil {
+		return nil, err
+	}
+
+	if target.LocalPath != "" {
+		localDataDir := d.telegramClient.LocalDataDir()
+		rc, openErr := OpenLocalFileRange(localDataDir, target.LocalPath, start, end)
+		if openErr == nil {
+			if d.logger != nil {
+				d.logger.Debug("telegram.download.local_volume_read",
+					"fileId", effFileID,
+					"path", target.LocalPath,
+					"start", start,
+					"end", end,
+				)
+			}
+			return rc, nil
+		}
+
+		if errors.Is(openErr, os.ErrNotExist) {
+			if d.logger != nil {
+				d.logger.Info("telegram.download.local_file_missing_reresolve",
+					"fileId", effFileID,
+					"stalePath", target.LocalPath,
+				)
+			}
+			d.telegramClient.InvalidateFileLink(effFileID)
+			refreshed, rErr := d.telegramClient.ResolveFileTarget(ctx, effFileID, effBotID)
+			if rErr == nil {
+				target = refreshed
+				if target.LocalPath != "" {
+					rcRetry, retryErr := OpenLocalFileRange(localDataDir, target.LocalPath, start, end)
+					if retryErr == nil {
+						return rcRetry, nil
+					}
+					openErr = retryErr
+				}
+			} else if d.logger != nil {
+				d.logger.Warn("telegram.download.local_reresolve_failed",
+					"fileId", effFileID,
+					"error", rErr,
+				)
+			}
+		}
+
+		if d.logger != nil {
+			d.logger.Warn("telegram.download.local_open_fallback_http",
+				"fileId", effFileID,
+				"path", target.LocalPath,
+				"error", openErr,
+			)
+		}
+	}
+
+	return d.fetchWithRange(ctx, target.URL, start, end)
 }
 
 func (d *Downloader) fetchWithRange(ctx context.Context, targetURL string, start, end int64) (io.ReadCloser, error) {
@@ -50,12 +117,7 @@ func (d *Downloader) fetchWithRange(ctx context.Context, targetURL string, start
 }
 
 func (d *Downloader) streamSingle(ctx context.Context, w io.Writer, info *DownloadInfo, start, end int64) error {
-	targetURL, err := d.resolveFileLink(ctx, info.TelegramFileID, info.BotID, info.TelegramMessageID, nil)
-	if err != nil {
-		return err
-	}
-
-	respBody, err := d.fetchWithRange(ctx, targetURL, start, end)
+	respBody, err := d.openStreamRange(ctx, info.TelegramFileID, info.BotID, info.TelegramMessageID, nil, start, end)
 	if err != nil {
 		return err
 	}
@@ -107,7 +169,7 @@ func (d *Downloader) streamChunked(ctx context.Context, w io.Writer, info *Downl
 			if !chunksToFetch[p].chunk.IsBuffered {
 				c := chunksToFetch[p].chunk
 				go func() {
-					_, _ = d.resolveFileLink(context.Background(), c.TelegramFileID, c.BotID, c.TelegramMessageID, &c.ID)
+					_, _, _, _ = d.resolveFileTarget(context.Background(), c.TelegramFileID, c.BotID, c.TelegramMessageID, &c.ID)
 				}()
 			}
 		}
@@ -123,12 +185,15 @@ func (d *Downloader) streamChunked(ctx context.Context, w io.Writer, info *Downl
 				return err
 			}
 		} else {
-			targetURL, err := d.resolveFileLink(ctx, chunkReq.chunk.TelegramFileID, chunkReq.chunk.BotID, chunkReq.chunk.TelegramMessageID, &chunkReq.chunk.ID)
-			if err != nil {
-				return err
-			}
-
-			respBody, err := d.fetchWithRange(ctx, targetURL, chunkReq.fetchStart, chunkReq.fetchEnd)
+			respBody, err := d.openStreamRange(
+				ctx,
+				chunkReq.chunk.TelegramFileID,
+				chunkReq.chunk.BotID,
+				chunkReq.chunk.TelegramMessageID,
+				&chunkReq.chunk.ID,
+				chunkReq.fetchStart,
+				chunkReq.fetchEnd,
+			)
 			if err != nil {
 				return err
 			}

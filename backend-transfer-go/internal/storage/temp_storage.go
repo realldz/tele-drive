@@ -14,9 +14,12 @@ type TempStorage struct {
 }
 
 func NewTempStorage(baseDir string) (*TempStorage, error) {
-	if err := os.MkdirAll(baseDir, 0755); err != nil {
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return nil, err
 	}
+	// Defeat restrictive process umasks so UID 101 telegram-bot-api can traverse
+	// /data/upload-buffer/.tg-stage when disk-tier file:// staging is active.
+	_ = os.Chmod(baseDir, 0o755)
 	return &TempStorage{baseDir: baseDir}, nil
 }
 
@@ -167,7 +170,8 @@ func (s *TempStorage) Exists(key string) bool {
 }
 
 // ListBufferedKeys returns slash-normalized relative keys for all buffered upload
-// files and chunks on local disk, skipping the zip/ archive workspace directory.
+// files and chunks on local disk, skipping internal workspace directories (zip/
+// archive parts and .tg-stage/ active local Bot API file:// staging).
 // Sent in NodeHello so Core can reconcile orphaned vs pending buffered uploads.
 func (s *TempStorage) ListBufferedKeys() ([]string, error) {
 	cleanBase := filepath.Clean(s.baseDir)
@@ -186,12 +190,13 @@ func (s *TempStorage) ListBufferedKeys() ([]string, error) {
 		}
 		norm := filepath.ToSlash(rel)
 		if d.IsDir() {
-			if norm == "zip" || strings.HasPrefix(norm, "zip/") {
+			if norm == "zip" || strings.HasPrefix(norm, "zip/") ||
+				norm == ".tg-stage" || strings.HasPrefix(norm, ".tg-stage/") {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if strings.HasPrefix(norm, "zip/") {
+		if strings.HasPrefix(norm, "zip/") || strings.HasPrefix(norm, ".tg-stage/") {
 			return nil
 		}
 		if d.Type().IsRegular() {

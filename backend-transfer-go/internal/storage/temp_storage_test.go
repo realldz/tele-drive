@@ -20,6 +20,9 @@ func TestTempStorage_ListBufferedKeys_SkipsZip(t *testing.T) {
 	if err := ts.WriteBytes("zip/job-1/part000.zip", []byte("zipdata")); err != nil {
 		t.Fatalf("write zip: %v", err)
 	}
+	if err := ts.WriteBytes(".tg-stage/stage-a1b2c3d4/chunk.part001", []byte("staged")); err != nil {
+		t.Fatalf("write .tg-stage: %v", err)
+	}
 
 	keys, err := ts.ListBufferedKeys()
 	if err != nil {

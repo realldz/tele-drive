@@ -12,24 +12,29 @@ import (
 const NodeVersion = "2.0.0"
 
 type Config struct {
-	Port                    int
-	WorkerPoolSize          int
-	BandwidthCheckEnabled   bool
-	TelegramBotToken        string
-	TelegramChatID          string
-	TelegramAPIRoot         string
-	TelegramUploadBotTokens []string
-	TelegramSendRateLimit   int
-	MaxChunkSize            int64
-	MaxBufferFileSize       int64
-	MaxBufferDiskMb         int64
-	JWTSecret               string
-	MasterSecret            string
-	LogDir                  string
-	LogLevel                string
-	CorsOrigins             []string
-	StreamCookieSameSite    string
-	UploadBufferDir         string
+	Port                      int
+	WorkerPoolSize            int
+	BandwidthCheckEnabled     bool
+	TelegramBotToken          string
+	TelegramChatID            string
+	TelegramAPIRoot           string
+	TelegramUploadBotTokens   []string
+	TelegramSendRateLimit     int
+	TelegramLocalDataDir      string
+	TelegramStageRamDir       string
+	TelegramStageRamMaxMb     int64
+	TelegramStageRamMinFreeMb int64
+	TelegramStageDiskDir      string
+	MaxChunkSize              int64
+	MaxBufferFileSize         int64
+	MaxBufferDiskMb           int64
+	JWTSecret                 string
+	MasterSecret              string
+	LogDir                    string
+	LogLevel                  string
+	CorsOrigins               []string
+	StreamCookieSameSite      string
+	UploadBufferDir           string
 
 	// Outbound WSS-gRPC tunnel settings (Transfer Node -> Core).
 	CoreTunnelURL string
@@ -90,6 +95,16 @@ func Load() *Config {
 		}
 	}
 
+	stageRamMaxMb, err := strconv.ParseInt(strings.TrimSpace(getEnv("TELEGRAM_LOCAL_STAGE_RAM_MAX_MB", "0")), 10, 64)
+	if err != nil {
+		stageRamMaxMb = 0
+	}
+
+	stageRamMinFreeMb, err := strconv.ParseInt(strings.TrimSpace(getEnv("TELEGRAM_LOCAL_STAGE_RAM_MIN_FREE_MB", "256")), 10, 64)
+	if err != nil || stageRamMinFreeMb < 0 {
+		stageRamMinFreeMb = 256
+	}
+
 	masterSecret := getEnv("MASTER_SECRET", "")
 	if len(masterSecret) > 0 && len(masterSecret) != 32 {
 		log.Printf("Warning: MASTER_SECRET is %d bytes, expected exactly 32 bytes", len(masterSecret))
@@ -112,32 +127,37 @@ func Load() *Config {
 	}
 
 	return &Config{
-		Port:                    port,
-		WorkerPoolSize:          workerPoolSize,
-		BandwidthCheckEnabled:   bandwidthCheckEnabled,
-		TelegramBotToken:        getEnv("TELEGRAM_BOT_TOKEN", ""),
-		TelegramChatID:          getEnv("TELEGRAM_CHAT_ID", ""),
-		TelegramAPIRoot:         getEnv("TELEGRAM_API_ROOT", ""),
-		TelegramUploadBotTokens: uploadBots,
-		TelegramSendRateLimit:   rateLimit,
-		MaxChunkSize:            maxChunk,
-		MaxBufferFileSize:       maxBufferFile,
-		MaxBufferDiskMb:         maxBufferDiskMb,
-		JWTSecret:               getEnv("JWT_SECRET", ""),
-		MasterSecret:            masterSecret,
-		LogDir:                  getEnv("LOG_DIR", ".logs"),
-		LogLevel:                getEnv("LOG_LEVEL", "info"),
-		CorsOrigins:             corsOrigins,
-		StreamCookieSameSite:    streamCookieSameSite,
-		UploadBufferDir:         getEnv("UPLOAD_BUFFER_DIR", ".upload-buffer"),
-		CoreTunnelURL:           strings.TrimSpace(getEnv("CORE_TUNNEL_URL", "")),
-		NodeToken:               strings.TrimSpace(getEnv("NODE_TOKEN", "")),
-		PublicURL:               publicURL,
-		NestJSGrpcURL:           strings.TrimSpace(getEnv("NESTJS_GRPC_URL", "localhost:50051")),
-		S3Domain:                strings.TrimSpace(getEnv("S3_DOMAIN", "")),
-		GrpcTLSCert:             getEnv("GRPC_TLS_CERT", ""),
-		GrpcTLSKey:              getEnv("GRPC_TLS_KEY", ""),
-		GrpcTLSCA:               getEnv("GRPC_TLS_CA", ""),
+		Port:                      port,
+		WorkerPoolSize:            workerPoolSize,
+		BandwidthCheckEnabled:     bandwidthCheckEnabled,
+		TelegramBotToken:          getEnv("TELEGRAM_BOT_TOKEN", ""),
+		TelegramChatID:            getEnv("TELEGRAM_CHAT_ID", ""),
+		TelegramAPIRoot:           getEnv("TELEGRAM_API_ROOT", ""),
+		TelegramUploadBotTokens:   uploadBots,
+		TelegramSendRateLimit:     rateLimit,
+		TelegramLocalDataDir:      strings.TrimSpace(getEnv("TELEGRAM_LOCAL_DATA_DIR", "/var/lib/telegram-bot-api")),
+		TelegramStageRamDir:       strings.TrimSpace(getEnv("TELEGRAM_LOCAL_STAGE_RAM_DIR", "")),
+		TelegramStageRamMaxMb:     stageRamMaxMb,
+		TelegramStageRamMinFreeMb: stageRamMinFreeMb,
+		TelegramStageDiskDir:      strings.TrimSpace(getEnv("TELEGRAM_LOCAL_STAGE_DISK_DIR", "")),
+		MaxChunkSize:              maxChunk,
+		MaxBufferFileSize:         maxBufferFile,
+		MaxBufferDiskMb:           maxBufferDiskMb,
+		JWTSecret:                 getEnv("JWT_SECRET", ""),
+		MasterSecret:              masterSecret,
+		LogDir:                    getEnv("LOG_DIR", ".logs"),
+		LogLevel:                  getEnv("LOG_LEVEL", "info"),
+		CorsOrigins:               corsOrigins,
+		StreamCookieSameSite:      streamCookieSameSite,
+		UploadBufferDir:           getEnv("UPLOAD_BUFFER_DIR", ".upload-buffer"),
+		CoreTunnelURL:             strings.TrimSpace(getEnv("CORE_TUNNEL_URL", "")),
+		NodeToken:                 strings.TrimSpace(getEnv("NODE_TOKEN", "")),
+		PublicURL:                 publicURL,
+		NestJSGrpcURL:             strings.TrimSpace(getEnv("NESTJS_GRPC_URL", "localhost:50051")),
+		S3Domain:                  strings.TrimSpace(getEnv("S3_DOMAIN", "")),
+		GrpcTLSCert:               getEnv("GRPC_TLS_CERT", ""),
+		GrpcTLSKey:                getEnv("GRPC_TLS_KEY", ""),
+		GrpcTLSCA:                 getEnv("GRPC_TLS_CA", ""),
 	}
 }
 

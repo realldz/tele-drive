@@ -40,13 +40,16 @@ services:
 
   # ─── Telegram Local Bot API Server ──────────────────────────────────
   telegram-bot-api:
-    image: aiogram/telegram-bot-api:latest
+    build: ./telegram-bot-api
     environment:
       TELEGRAM_API_ID: ${TELEGRAM_API_ID}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
       TELEGRAM_LOCAL: "1"
+      TELEGRAM_VERBOSITY: "${TELEGRAM_VERBOSITY:-1}"
     volumes:
       - telegram-data:/var/lib/telegram-bot-api
+      - telegram-stage-ram:/var/lib/telegram-stage-ram:ro
+      - upload-buffer:/data/upload-buffer:ro
     healthcheck:
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8081"]
       interval: 10s
@@ -70,7 +73,7 @@ services:
       - SSL_CERT_FILE=${SSL_CERT_FILE:-cert.pem}
       - SSL_KEY_FILE=${SSL_KEY_FILE:-key.pem}
     healthcheck:
-      # :8088 is the internal Telegram fast-path proxy used by backend-transfer.
+      # :8088 is the internal Telegram fast-path proxy retained for backend-core legacy fallback.
       test: ["CMD-SHELL", "nc -z 127.0.0.1 8088"]
       interval: 10s
       timeout: 5s
@@ -119,7 +122,12 @@ services:
       PORT: 3001
       CORE_TUNNEL_URL: ws://backend-core:3001/v1/internal/node-tunnel
       NODE_TOKEN: ${LOCAL_NODE_BOOTSTRAP_TOKEN:-tele-drive-local-node-token}
-      TELEGRAM_API_ROOT: http://nginx:8088
+      TELEGRAM_API_ROOT: http://telegram-bot-api:8081
+      TELEGRAM_LOCAL_DATA_DIR: /var/lib/telegram-bot-api
+      TELEGRAM_LOCAL_STAGE_RAM_DIR: /var/lib/telegram-stage-ram
+      TELEGRAM_LOCAL_STAGE_RAM_MAX_MB: ${TELEGRAM_LOCAL_STAGE_RAM_MAX_MB:-0}
+      TELEGRAM_LOCAL_STAGE_RAM_MIN_FREE_MB: ${TELEGRAM_LOCAL_STAGE_RAM_MIN_FREE_MB:-256}
+      TELEGRAM_LOCAL_STAGE_DISK_DIR: /data/upload-buffer/.tg-stage
       UPLOAD_BUFFER_DIR: /data/upload-buffer
       MAX_BUFFER_FILE_SIZE: ${MAX_BUFFER_FILE_SIZE:-52428800}
       S3_DOMAIN: ${S3_DOMAIN:-s3.example.com}
@@ -127,6 +135,8 @@ services:
     volumes:
       - ./backend/.logs/transfer:/app/.logs
       - upload-buffer:/data/upload-buffer
+      - telegram-data:/var/lib/telegram-bot-api:ro
+      - telegram-stage-ram:/var/lib/telegram-stage-ram
     depends_on:
       telegram-bot-api:
         condition: service_started
@@ -165,3 +175,9 @@ volumes:
   postgres-data:
   redis-data:
   upload-buffer:
+  telegram-stage-ram:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=${TELEGRAM_STAGE_TMPFS_SIZE:-50%},mode=0755
